@@ -11,3 +11,5 @@ __pycache__/
 packaging/libexecinfo/dist/
 # smoke test results (smoke/run.sh)
 /smoke/out/
+AGENTS.md
+AGENTS.ko.md
