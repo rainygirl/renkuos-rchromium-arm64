@@ -9,3 +9,5 @@ __pycache__/
 /release/
 # cross-built by pkgman-repo/scripts/cross-arm64.sh libexecinfo
 packaging/libexecinfo/dist/
+# smoke test results (smoke/run.sh)
+/smoke/out/
