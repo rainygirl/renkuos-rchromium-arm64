@@ -17,6 +17,13 @@
 #   --mem MB / --smp N    VM size (default 4096 / 2)
 #   --page-timeout S      seconds a page gets to finish loading (default 90)
 #   --keep                leave the overlay in the output directory
+#   --ime                 also check the input method's location reply (the
+#                         Hanja list under the text) with imeprobe
+#   --imeprobe FILE       imeprobe binary for the guest (default
+#                         smoke/out/imeprobe/ARCH/imeprobe, built with
+#                         smoke/imeprobe/build.sh if missing)
+#   --cookies             also check chrome.cookies with smoke/cookieext
+#   --no-pages            skip the page checks (with --ime / --cookies)
 #
 # The base image is never written: the VM runs on a qcow2 overlay created in
 # smoke/out/<timestamp>/ and deleted at the end. Results, screenshots and logs
@@ -40,6 +47,10 @@ SMP=2
 PAGE_TIMEOUT=90
 KEEP=0
 BASE=
+IME=0
+IMEPROBE=
+COOKIES=0
+PAGES=1
 
 die() { echo "smoke: $*" >&2; exit 2; }
 
@@ -55,6 +66,10 @@ while [ $# -gt 0 ]; do
 		--smp) SMP="$2"; shift 2 ;;
 		--page-timeout) PAGE_TIMEOUT="$2"; shift 2 ;;
 		--keep) KEEP=1; shift ;;
+		--ime) IME=1; shift ;;
+		--imeprobe) IMEPROBE="$2"; IME=1; shift 2 ;;
+		--cookies) COOKIES=1; shift ;;
+		--no-pages) PAGES=0; shift ;;
 		-h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
 		-*) die "unknown option $1 (try --help)" ;;
 		*) [ -z "$BASE" ] || die "one base image only"; BASE="$1"; shift ;;
@@ -66,12 +81,24 @@ done
 [ -f "$KEY" ] || die "no ssh key at $KEY (set --key or SMOKE_SSH_KEY)"
 [ -z "$HPKG" ] || [ -f "$HPKG" ] || die "no such hpkg: $HPKG"
 [ ${#URLS[@]} -gt 0 ] || URLS=(https://example.com https://www.google.com https://news.naver.com)
+[ "$PAGES" = 1 ] || URLS=()
+[ ${#URLS[@]} -gt 0 ] || [ "$IME" = 1 ] || [ "$COOKIES" = 1 ] || die "--no-pages leaves nothing to check"
+[ -z "$IMEPROBE" ] || [ -f "$IMEPROBE" ] || die "no such imeprobe: $IMEPROBE"
 case "$ARCH" in
 	arm64) QEMU=qemu-system-aarch64; : "${GUSER:=baron}"; BOOT_TIMEOUT=300 ;;
 	x86_64) QEMU=qemu-system-x86_64; : "${GUSER:=user}"; BOOT_TIMEOUT=1200 ;;
 	*) die "--arch must be arm64 or x86_64" ;;
 esac
 PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [ "$IME" = 1 ] && [ -z "$IMEPROBE" ]; then
+	IMEPROBE="$HERE/out/imeprobe/$ARCH/imeprobe"
+	if [ ! -f "$IMEPROBE" ]; then
+		echo "smoke: building imeprobe for $ARCH (smoke/imeprobe/build.sh)"
+		"$HERE/imeprobe/build.sh" "$ARCH" >/dev/null || IMEPROBE=
+		# Without a cross build, compile it in the guest if it has a compiler.
+		[ -f "$IMEPROBE" ] || IMEPROBE=guest
+	fi
+fi
 command -v "$QEMU" >/dev/null || die "$QEMU not found (brew install qemu)"
 command -v qemu-img >/dev/null || die "qemu-img not found"
 command -v python3 >/dev/null || die "python3 not found"
@@ -316,16 +343,43 @@ TUNNEL_PID=$!
 chromium_pids() { g ps </dev/null | grep 'R Chromium' | awk '{print $(NF-3)}'; }
 renderer_count() { g ps </dev/null | grep -c -- '--type=renderer'; }
 
+# SMOKE_HOLD=1: pause with the browser still running, to look around in the
+# guest, until $OUT/release exists.
+hold() {
+	[ -n "${SMOKE_HOLD:-}" ] || return 0
+	log "  holding: ssh -p $SSH_PORT -i $KEY $GUSER@127.0.0.1; touch $OUT/release to go on"
+	while [ ! -e "$OUT/release" ]; do sleep 2; done
+}
+
+# Stop the browser BPID, keep its log NAME, remove its profile PROF.
+stop_browser() {
+	local left
+	g "kill $1" </dev/null 2>/dev/null
+	for _ in $(seq 1 10); do [ -z "$(chromium_pids)" ] && break; sleep 1; done
+	left="$(chromium_pids | tr '\n' ' ')"
+	[ -z "${left// }" ] || g "kill -9 $left" </dev/null 2>/dev/null
+	g "cat /boot/home/smoke/$2.log" </dev/null > "$OUT/$2.guest.log" 2>/dev/null
+	g "rm -rf $3" </dev/null
+}
+
+# Start rchromium with a fresh profile PROF, logging to NAME.log; the rest
+# of the arguments go to the browser. Prints the browser's pid (its team).
+start_browser() {
+	local prof="$1" name="$2"
+	shift 2
+	g "rm -rf $prof; cd /boot/home/smoke && { rchromium --remote-debugging-port=9222 --user-data-dir=$prof --disk-cache-size=20000000 $* > $name.log 2>&1 </dev/null & echo \$!; }" </dev/null
+}
+
 RESULTS="$OUT/results.txt"
 : > "$RESULTS"
 FAILS=0
 n=0
-for url in "${URLS[@]}"; do
+for url in ${URLS[@]+"${URLS[@]}"}; do
 	n=$((n + 1))
 	name="$(printf '%02d' "$n")-$(echo "$url" | sed -E 's#^[a-z]+://##; s#[^A-Za-z0-9.]+#_#g; s#_+$##')"
 	log "page $n: $url"
 	prof="/boot/home/smoke/profile-$n"
-	bpid="$(g "rm -rf $prof; cd /boot/home/smoke && { rchromium --remote-debugging-port=9222 --user-data-dir=$prof --disk-cache-size=20000000 '$url' > $name.log 2>&1 </dev/null & echo \$!; }" </dev/null)"
+	bpid="$(start_browser "$prof" "$name" "'$url'")"
 	log "  browser pid $bpid"
 	json="$(python3 "$HERE/cdp.py" "$DEV_PORT" "$url" "$OUT/$name.png" --timeout "$PAGE_TIMEOUT")"
 	echo "$json" > "$OUT/$name.json"
@@ -346,13 +400,84 @@ for url in "${URLS[@]}"; do
 	log "  $line"
 	[ "$verdict" = PASS ] || FAILS=$((FAILS + 1))
 	# Stop this browser before the next page: renderers go with it.
-	g "kill $bpid" </dev/null 2>/dev/null
-	for _ in $(seq 1 10); do [ -z "$(chromium_pids)" ] && break; sleep 1; done
-	left="$(chromium_pids | tr '\n' ' ')"
-	[ -z "${left// }" ] || g "kill -9 $left" </dev/null 2>/dev/null
-	g "cat /boot/home/smoke/$name.log" </dev/null > "$OUT/$name.guest.log" 2>/dev/null
-	g "rm -rf $prof" </dev/null
+	stop_browser "$bpid" "$name" "$prof"
 done
+
+# --- chrome.cookies -------------------------------------------------------------
+# smoke/cookieext calls chrome.cookies at startup and opens done.html with the
+# results in its URL; checks.py reads them from the DevTools target list.
+CHECKS=${#URLS[@]}
+if [ "$COOKIES" = 1 ]; then
+	CHECKS=$((CHECKS + 1))
+	log "cookies: chrome.cookies through smoke/cookieext"
+	g 'rm -rf /boot/home/smoke/cookieext && mkdir -p /boot/home/smoke/cookieext' </dev/null
+	for f in manifest.json bg.js done.html; do
+		g "cat > /boot/home/smoke/cookieext/$f" < "$HERE/cookieext/$f"
+	done
+	bpid="$(start_browser /boot/home/smoke/profile-cookies cookies \
+		--load-extension=/boot/home/smoke/cookieext about:blank)"
+	log "  browser pid $bpid"
+	python3 "$HERE/checks.py" cookies "$DEV_PORT" --timeout "$PAGE_TIMEOUT" > "$OUT/cookies.txt"
+	rc=$?
+	sed 's/^/  /' "$OUT/cookies.txt"
+	if [ "$rc" = 0 ]; then
+		line="PASS  chrome.cookies  (get/getAll/set/remove/getAllCookieStores/onChanged as in Chrome)"
+	else
+		line="FAIL  chrome.cookies  ($(grep '^FAIL' "$OUT/cookies.txt" | sed 's/^FAIL  //' | paste -sd ';' -))"
+		FAILS=$((FAILS + 1))
+	fi
+	echo "$line" >> "$RESULTS"
+	log "  $line"
+	stop_browser "$bpid" cookies /boot/home/smoke/profile-cookies
+fi
+
+# --- input method location reply --------------------------------------------------
+# imeprobe plays a Korean input method at the focused textarea of smoke/ime.html
+# and prints where the browser says the composition is (where the Hanja list
+# opens); checks.py compares that with the window and the textarea.
+if [ "$IME" = 1 ]; then
+	CHECKS=$((CHECKS + 1))
+	log "ime: input method location reply through imeprobe"
+	g 'cat > /boot/home/smoke/ime.html' < "$HERE/ime.html"
+	why=
+	if [ "$IMEPROBE" = guest ]; then
+		log "  no cross-built imeprobe; compiling it in the guest"
+		g 'cat > /boot/home/smoke/imeprobe.cpp' < "$HERE/imeprobe/imeprobe.cpp"
+		g 'cd /boot/home/smoke && g++ -O2 -o imeprobe imeprobe.cpp -lbe' </dev/null 2>&1 | tail -n 20 | sed 's/^/  g++: /'
+	else
+		log "  imeprobe: $IMEPROBE"
+		g 'cat > /boot/home/smoke/imeprobe && chmod +x /boot/home/smoke/imeprobe' < "$IMEPROBE"
+	fi
+	g 'test -x /boot/home/smoke/imeprobe' </dev/null || why="no imeprobe in the guest (smoke/imeprobe/build.sh failed and the guest has no g++)"
+	if [ -z "$why" ]; then
+		bpid="$(start_browser /boot/home/smoke/profile-ime ime file:///boot/home/smoke/ime.html)"
+		log "  browser pid $bpid"
+		python3 "$HERE/checks.py" ime-page "$DEV_PORT" --timeout "$PAGE_TIMEOUT" > "$OUT/ime-page.json"
+		sed 's/^/  page: /' "$OUT/ime-page.json"
+		sleep 2
+		g "/boot/home/smoke/imeprobe $bpid" </dev/null > "$OUT/imeprobe.txt" 2>&1
+		sed 's/^/  imeprobe: /' "$OUT/imeprobe.txt"
+		python3 "$HERE/checks.py" ime-verdict "$OUT/ime-page.json" "$OUT/imeprobe.txt" "$DEV_PORT" > "$OUT/ime.txt"
+		rc=$?
+		sed 's/^/  /' "$OUT/ime.txt"
+		python3 "$HERE/qmp.py" "$QMP_SOCK" screendump "$OUT/ime-screen.png" 2>/dev/null || true
+		if [ "$rc" = 0 ]; then
+			why=
+			line="PASS  input method location reply  ($(grep 'inside the window' "$OUT/ime.txt" | sed 's/.*(\(.*\))$/\1/'))"
+		else
+			why="$(grep '^FAIL' "$OUT/ime.txt" | sed 's/^FAIL  //' | paste -sd ';' -)"
+			[ -n "$why" ] || why="checks.py ime-verdict failed (see ime.txt)"
+		fi
+		hold
+		stop_browser "$bpid" ime /boot/home/smoke/profile-ime
+	fi
+	if [ -n "$why" ]; then
+		line="FAIL  input method location reply  ($why)"
+		FAILS=$((FAILS + 1))
+	fi
+	echo "$line" >> "$RESULTS"
+	log "  $line"
+fi
 
 g 'cat /boot/system/var/log/syslog' </dev/null > "$OUT/syslog.txt" 2>/dev/null
 
@@ -361,8 +486,8 @@ echo "== R Chromium smoke test, $ARCH, $PKG"
 cat "$RESULTS"
 echo "== output: $OUT"
 if [ "$FAILS" -gt 0 ]; then
-	echo "== FAIL ($FAILS of ${#URLS[@]} pages)"
+	echo "== FAIL ($FAILS of $CHECKS checks)"
 	exit 1
 fi
-echo "== PASS (${#URLS[@]} pages)"
+echo "== PASS ($CHECKS checks)"
 exit 0
