@@ -32,7 +32,8 @@ Checked 2026-12-14 against the port scripts of both trees.
 | `--user-agent=` honoured | not needed | yes (`port-shell-ua-switch.py`) | 114 needs it because Slack refuses Chrome < 138; 154 is new enough. |
 | WebHID service for Haiku (x.com sign-in) | yes (`port-hid-haiku.py`) | yes (`port-hid-haiku.py`) | |
 | Extensions (Manifest V3, toolbar buttons) | yes | yes | |
-| `chrome.cookies` for extensions | yes | ported, builds and links; not yet run on a device (5943233) | 114 has no cookie partition keys and one INSERTED change cause; follows Chrome 114's own cookies_api.cc. |
+| `chrome.cookies` for extensions | yes | yes, in the source (5943233); ran on the VAIO P 2026-12-14, not yet in a published package | 114 has no cookie partition keys and one INSERTED change cause; follows Chrome 114's own cookies_api.cc. |
+| Answers the input method's location request (Hanja list under the text) | in the source (90511f2), not built: needs the shim rebuilt with it | yes (e94ca75), probed on the VAIO P | 114's "screen" coordinates turned out to be the content view's; 154's code assumes real screen coordinates (it subtracts the content frame's origin) -- check that when it is first built. |
 | Renderers drop root | yes | yes (`port-sandbox.py`) | |
 | CJK, Arabic, colour emoji fonts | bundled | bundled | |
 | Interactive window resize reflows the page | yes (`HostResizeObserver`) | yes (0b99cc5, `ShellContentFillLayoutManager`) | Same bug, fixed independently. |
@@ -45,5 +46,5 @@ Checked 2026-12-14 against the port scripts of both trees.
 ## Open items
 
 - Rebuild and republish the x86_64 package so it carries `port-rlimit.py`.
-- Run `chrome.cookies` on the 114 build on a 32-bit machine, then say so in renkuos-rchromium-x86's READMEs (they still call it unsupported).
+- Publish a 114 package with `chrome.cookies`, then say so in renkuos-rchromium-x86's READMEs (they still call it unsupported).
 - Release smoke test (`smoke/`) on x86_64: the script has an x86_64 path that has never run.
