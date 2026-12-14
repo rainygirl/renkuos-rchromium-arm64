@@ -245,6 +245,22 @@ survived this round trip.
 
 Maintainers publish releases.
 
+To make a GitHub release from packages that are already published, so that
+the release holds exactly the published build:
+
+```sh
+packaging/release-from-hpkg.sh --repo-url <package repo URL> --title "..." \
+    --notes notes.md v<version>-<rev> rchromium-<ver>-<rev>-arm64.hpkg \
+    rchromium-<ver>-<rev>-x86_64.hpkg
+```
+
+It checks each hpkg against the repository, extracts it, packs the
+`install.py` tarball and creates the release (or replaces its assets). It
+needs Haiku's `package` tool (`PACKAGE_TOOL`, on `PATH`, or inside a build
+container via `PACKAGE_DOCKER` / `PACKAGE_DOCKER_TOOL`); `--dry-run` stops
+before uploading.
+
+
 ## 7. Test
 
 `smoke/run.sh` boots a throwaway qcow2 overlay of a Haiku/RenkuOS disk image

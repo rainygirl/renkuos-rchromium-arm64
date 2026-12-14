@@ -246,6 +246,22 @@ package create -z zlib -2 -C . -i .PackageInfo rchromium-<new>.hpkg
 
 릴리스 배포는 메인테이너가 합니다.
 
+이미 배포한 패키지로 GitHub 릴리스를 만들면, 릴리스와 패키지 저장소에 정확히
+같은 빌드가 들어갑니다:
+
+```sh
+packaging/release-from-hpkg.sh --repo-url <패키지 저장소 URL> --title "..." \
+    --notes notes.md v<버전>-<리비전> rchromium-<ver>-<rev>-arm64.hpkg \
+    rchromium-<ver>-<rev>-x86_64.hpkg
+```
+
+각 hpkg가 저장소의 파일과 같은지 확인하고, 풀어서 `install.py`용 tarball을
+만든 뒤 릴리스를 만듭니다(이미 있으면 첨부 파일만 바꿉니다). Haiku의
+`package` 도구가 필요합니다(`PACKAGE_TOOL`, `PATH`, 또는 빌드 컨테이너 안의
+도구를 `PACKAGE_DOCKER` / `PACKAGE_DOCKER_TOOL`로 지정). `--dry-run`은 올리기
+직전에 멈춥니다.
+
+
 ## 7. 테스트
 
 `smoke/run.sh`는 Haiku/RenkuOS 디스크 이미지 위에 일회용 qcow2 오버레이를 만들어
