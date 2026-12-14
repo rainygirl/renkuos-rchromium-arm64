@@ -33,7 +33,7 @@ Checked 2026-12-14 against the port scripts of both trees.
 | WebHID service for Haiku (x.com sign-in) | yes (`port-hid-haiku.py`) | yes (`port-hid-haiku.py`) | |
 | Extensions (Manifest V3, toolbar buttons) | yes | yes | |
 | `chrome.cookies` for extensions | yes | yes, in the source (5943233); ran on the VAIO P 2026-12-14, not yet in a published package | 114 has no cookie partition keys and one INSERTED change cause; follows Chrome 114's own cookies_api.cc. |
-| Answers the input method's location request (Hanja list under the text) | in the source (90511f2), not built: needs the shim rebuilt with it | yes (e94ca75), probed on the VAIO P | 114's "screen" coordinates turned out to be the content view's; 154's code assumes real screen coordinates (it subtracts the content frame's origin) -- check that when it is first built. |
+| Answers the input method's location request (Hanja list under the text) | yes, built and typed in QEMU arm64 2026-12-14; not yet in a published package | yes (e94ca75, 9c8dafa), probed on the VAIO P | In both, Chromium's "screen" coordinates are the content view's, so the reply adds the view's screen position. 154 gives only the caret (no composition character bounds), so the list opens under the end of the word; 114 gives the start. |
 | Renderers drop root | yes | yes (`port-sandbox.py`) | |
 | CJK, Arabic, colour emoji fonts | bundled | bundled | |
 | Interactive window resize reflows the page | yes (`HostResizeObserver`) | yes (0b99cc5, `ShellContentFillLayoutManager`) | Same bug, fixed independently. |

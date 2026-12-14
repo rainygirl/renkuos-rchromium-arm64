@@ -36,6 +36,8 @@ class HaikuToolbarObserver {
   // coordinates, for placing the popup.
   virtual void OnExtensionActionClicked(const std::string& id,
                                         const gfx::Rect& anchor) {}
+  // Command+N or Command+T: open a new browser window.
+  virtual void OnNewWindow() {}
 
  protected:
   ~HaikuToolbarObserver() = default;
@@ -110,6 +112,10 @@ void HaikuDownloadsUpdate(uint32_t id,
                           HaikuDownloadState state);
 void HaikuDownloadsSetCancelCallback(
     base::RepeatingCallback<void(uint32_t)> callback);
+
+// A page's renderer ran out of memory: tell the user (see
+// HaikuShimNotifyOutOfMemory). `page` is its title or host, or empty.
+void HaikuNotifyOutOfMemory(const std::string& page);
 
 // Called by HaikuWindow (on the UI thread) to reach the registered observer.
 // Returns null if none is registered for the widget.

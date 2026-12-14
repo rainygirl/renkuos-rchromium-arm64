@@ -344,6 +344,11 @@ void HaikuEventBridge::OnInstall() {
       FROM_HERE, base::BindOnce(&HaikuWindow::OnToolbarInstall, window_));
 }
 
+void HaikuEventBridge::OnNewWindow() {
+  ui_task_runner_->PostTask(
+      FROM_HERE, base::BindOnce(&HaikuWindow::OnToolbarNewWindow, window_));
+}
+
 void HaikuEventBridge::OnExtensionActionClicked(const char* id,
                                                 float x,
                                                 float y,

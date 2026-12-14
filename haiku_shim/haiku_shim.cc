@@ -14,6 +14,7 @@
 
 #include "haiku_shim.h"
 
+#include <Alert.h>
 #include <Application.h>
 #include <Button.h>
 #include <Entry.h>
@@ -33,11 +34,14 @@
 #include <InterfaceDefs.h>
 #include <ListItem.h>
 #include <Locker.h>
+#include <MenuItem.h>
 #include <Message.h>
+#include <MessageFilter.h>
 #include <Messenger.h>
 #include <OS.h>
 #include <OutlineListView.h>
 #include <Path.h>
+#include <PopUpMenu.h>
 #include <Rect.h>
 #include <Screen.h>
 #include <ScrollView.h>
@@ -53,6 +57,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -67,11 +72,22 @@ const char kAppSignature[] = "application/x-vnd.Chromium-Ozone";
 sem_id g_app_ready = -1;
 bool g_app_started = false;
 
+// The application, for one thing BApplication does not do: at system
+// shutdown the registrar asks it to quit ("_shutdown_"), and the plain
+// BApplication answer leaves Chromium's own windows to the registrar, which
+// then waits on a browser that is still tearing down. See QuitRequested(),
+// defined after ShimWindow.
+class ShimApplication : public BApplication {
+ public:
+  ShimApplication() : BApplication(kAppSignature) {}
+  bool QuitRequested();
+};
+
 int32 AppThreadEntry(void*) {
   // Stack-allocated and never destroyed: Run() only returns when the
   // application quits, which for this process means the whole team is going
   // away anyway.
-  BApplication app(kAppSignature);
+  ShimApplication app;
   // The constructor above sets be_app, so windows can be built from this
   // point on; callers do not have to wait for Run() to reach its loop.
   release_sem(g_app_ready);
@@ -277,8 +293,12 @@ const uint32 kMsgReloadStop = 'rchR';
 const uint32 kMsgGo = 'rchG';
 const uint32 kMsgAddBookmark = 'rchA';
 const uint32 kMsgOpenBookmarks = 'rchL';
+const uint32 kMsgShowBookmarks = 'rchK';
+const uint32 kMsgShowHistory = 'rchH';
+const uint32 kMsgShowDownloads = 'rchD';
 const uint32 kMsgInstall = 'rchI';
 const uint32 kMsgExtensionAction = 'rchX';
+const uint32 kMsgNewWindow = 'rchN';
 
 // Haiku scales its UI by the default font size, 12 pt being 1x (RENKU's
 // Retina mode sets 24 pt). The toolbar follows it, or at 2x its 30-pixel
@@ -350,12 +370,10 @@ class ChromeButton : public BView {
     // glyph in what is left.
     switch (glyph_) {
       case Glyph::kBack:
-        be_control_look->DrawArrowShape(this, rect, update_rect, base,
-                                        BControlLook::B_LEFT_ARROW, flags);
+        DrawArrow(rect, base, flags, false);
         break;
       case Glyph::kForward:
-        be_control_look->DrawArrowShape(this, rect, update_rect, base,
-                                        BControlLook::B_RIGHT_ARROW, flags);
+        DrawArrow(rect, base, flags, true);
         break;
       case Glyph::kReload:
         DrawReload(rect, base, flags);
@@ -393,30 +411,65 @@ class ChromeButton : public BView {
   }
 
  private:
-  // A three-quarter circle with an arrow head, the usual reload shape. There
-  // is no BControlLook primitive for it, so stroke it directly.
+  // Back and forward, as Chrome draws them: Material's "arrow_back" on the
+  // 24-unit grid, a shaft from x 20 to 7.83 two units thick and a head whose
+  // arms run to (12, 4) and (12, 20); forward is its mirror image.
+  void DrawArrow(BRect rect, const rgb_color& base, uint32 flags,
+                 bool forward) {
+    PushState();
+    SetHighColor(Ink(base, flags));
+    SetFlags(Flags() | B_SUBPIXEL_PRECISE);
+    const float box = std::min(rect.Width(), rect.Height()) * 0.9f;
+    const float k = box / 24.0f;
+    const BPoint origin(rect.left + (rect.Width() - box) / 2.0f,
+                        rect.top + (rect.Height() - box) / 2.0f);
+    auto at = [&](float x, float y) {
+      return BPoint(origin.x + (forward ? 24.0f - x : x) * k, origin.y + y * k);
+    };
+    BPoint arrow[9] = {at(20.0f, 11.0f),  at(7.83f, 11.0f), at(13.42f, 5.41f),
+                       at(12.0f, 4.0f),   at(4.0f, 12.0f),  at(12.0f, 20.0f),
+                       at(13.41f, 18.59f), at(7.83f, 13.0f), at(20.0f, 13.0f)};
+    FillPolygon(arrow, 9);
+    PopState();
+  }
+
+  // Reload, drawn as Chrome draws it (Material's "refresh", 24-unit grid):
+  // a ring of radius 6 to 8 around (12, 12) that runs clockwise from just
+  // below three o'clock round to half past one, and a right-angled arrow head
+  // with corners (13, 11), (20, 11) and (20, 4) closing the gap at the top
+  // right. There is no BControlLook primitive for it, so it is filled here.
   void DrawReload(BRect rect, const rgb_color& base, uint32 flags) {
     PushState();
     SetHighColor(Ink(base, flags));
-    SetPenSize(2.0f * UiScale());
     SetFlags(Flags() | B_SUBPIXEL_PRECISE);
 
-    // A third of the button across, the size the back and forward arrows
-    // are drawn at. "Half the button less 2 px" filled the button at 2x.
-    const BPoint center(rect.left + rect.Width() / 2.0f,
-                        rect.top + rect.Height() / 2.0f);
-    const float radius = std::min(rect.Width(), rect.Height()) * 0.3f;
-    StrokeArc(center, radius, radius, 300.0f, 300.0f);
-
-    // Arrow head at the open end of the arc, pointing clockwise.
-    const float head = radius * 0.55f;
-    const BPoint tip(center.x + radius, center.y);
-    BPoint points[3] = {
-        BPoint(tip.x, tip.y - head),
-        BPoint(tip.x - head * 0.8f, tip.y + head * 0.2f),
-        BPoint(tip.x + head * 0.8f, tip.y + head * 0.2f),
+    // The 24-unit grid scaled to most of the button; the glyph itself spans
+    // the middle 16 units, as large as the back and forward arrows look.
+    const float box = std::min(rect.Width(), rect.Height()) * 0.9f;
+    const float k = box / 24.0f;
+    const BPoint origin(rect.left + (rect.Width() - box) / 2.0f,
+                        rect.top + (rect.Height() - box) / 2.0f);
+    auto at = [&](float x, float y) {
+      return BPoint(origin.x + x * k, origin.y + y * k);
     };
-    FillPolygon(points, 3);
+
+    // The ring: outer edge forward, inner edge back. Screen angles grow
+    // clockwise (y points down); 14 to 315 degrees leaves the gap at the
+    // upper right.
+    const float kFrom = 14.0f, kTo = 315.0f;
+    const int kSteps = 48;
+    BPoint ring[2 * (kSteps + 1)];
+    for (int i = 0; i <= kSteps; i++) {
+      const double a = (kFrom + (kTo - kFrom) * i / kSteps) * M_PI / 180.0;
+      ring[i] = at(12.0f + 8.0f * static_cast<float>(cos(a)),
+                   12.0f + 8.0f * static_cast<float>(sin(a)));
+      ring[2 * kSteps + 1 - i] = at(12.0f + 6.0f * static_cast<float>(cos(a)),
+                                    12.0f + 6.0f * static_cast<float>(sin(a)));
+    }
+    FillPolygon(ring, 2 * (kSteps + 1));
+
+    BPoint head[3] = {at(13.0f, 11.0f), at(20.0f, 11.0f), at(20.0f, 4.0f)};
+    FillPolygon(head, 3);
     PopState();
   }
 
@@ -446,14 +499,15 @@ class ChromeButton : public BView {
 
   void DrawStar(BRect rect, const rgb_color& base, uint32 flags) {
     PushState();
-    // A bookmarked page's star is gold, as in other browsers.
-    const rgb_color gold = {235, 170, 20, 255};
-    SetHighColor(latched_ && (flags & BControlLook::B_DISABLED) == 0
-                     ? gold
-                     : Ink(base, flags));
+    // The star keeps the glyph colour when the page is bookmarked: the
+    // pressed-in button already says so, and a gold star on the darker
+    // pressed face could hardly be seen.
+    SetHighColor(Ink(base, flags));
     const BPoint center(rect.left + rect.Width() / 2.0f,
                         rect.top + rect.Height() / 2.0f);
-    const float outer = std::min(rect.Width(), rect.Height()) / 2.0f - 1.0f;
+    // About two thirds of the button across, like the other glyphs; half
+    // the button filled it edge to edge.
+    const float outer = std::min(rect.Width(), rect.Height()) * 0.34f;
     const float inner = outer * 0.42f;
     BPoint points[10];
     for (int i = 0; i < 10; ++i) {
@@ -463,7 +517,16 @@ class ChromeButton : public BView {
       points[i] = BPoint(center.x + radius * static_cast<float>(cos(angle)),
                          center.y + radius * static_cast<float>(sin(angle)));
     }
-    FillPolygon(points, 10);
+    // Filled when the page is bookmarked, an outline when it is not, as
+    // other browsers do.
+    if (latched_) {
+      FillPolygon(points, 10);
+    } else {
+      SetFlags(Flags() | B_SUBPIXEL_PRECISE);
+      SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
+      SetPenSize(std::max(1.0f, outer * 0.14f));
+      StrokePolygon(points, 10, true);
+    }
     PopState();
   }
 
@@ -662,10 +725,17 @@ class ActionButton : public BView {
   bool pressed_ = false;
 };
 
-class BookmarkStore {
+// A list of pages with the time each was last added, kept in a settings file.
+// Bookmarks and history are both one of these; history is capped.
+class UrlStore {
  public:
-  static BookmarkStore& Get() {
-    static BookmarkStore* instance = new BookmarkStore();
+  static UrlStore& Bookmarks() {
+    static UrlStore* instance = new UrlStore("bookmarks", 0);
+    return *instance;
+  }
+
+  static UrlStore& History() {
+    static UrlStore* instance = new UrlStore("history", 5000);
     return *instance;
   }
 
@@ -679,7 +749,7 @@ class BookmarkStore {
 
     BAutolock guard(lock_);
     EnsureLoaded();
-    // Re-bookmarking a page moves it to today rather than duplicating.
+    // Adding a page again moves it to now rather than duplicating it.
     for (size_t i = 0; i < items_.size(); ++i) {
       if (items_[i].url == entry.url) {
         items_.erase(items_.begin() + i);
@@ -687,6 +757,42 @@ class BookmarkStore {
       }
     }
     items_.push_back(entry);
+    if (limit_ > 0 && items_.size() > limit_)
+      items_.erase(items_.begin(), items_.end() - limit_);
+    Save();
+  }
+
+  // Gives the page its title once the page has one, without moving it.
+  void SetTitle(const std::string& url, const std::string& title) {
+    if (url.empty() || title.empty())
+      return;
+    const std::string key = Sanitise(url);
+    const std::string clean = Sanitise(title);
+    BAutolock guard(lock_);
+    EnsureLoaded();
+    for (size_t i = items_.size(); i-- > 0;) {
+      if (items_[i].url == key) {
+        if (items_[i].title != clean) {
+          items_[i].title = clean;
+          Save();
+        }
+        return;
+      }
+    }
+  }
+
+  // True when `url` is the most recently added page.
+  bool IsLatest(const std::string& url) {
+    const std::string key = Sanitise(url);
+    BAutolock guard(lock_);
+    EnsureLoaded();
+    return !items_.empty() && items_.back().url == key;
+  }
+
+  void Clear() {
+    BAutolock guard(lock_);
+    loaded_ = true;
+    items_.clear();
     Save();
   }
 
@@ -723,7 +829,8 @@ class BookmarkStore {
   }
 
  private:
-  BookmarkStore() : lock_("rchromium bookmarks") {}
+  UrlStore(const char* file_name, size_t limit)
+      : lock_("rchromium url store"), file_name_(file_name), limit_(limit) {}
 
   static std::string Sanitise(const std::string& text) {
     std::string out = text;
@@ -734,13 +841,13 @@ class BookmarkStore {
     return out;
   }
 
-  static bool SettingsPath(BPath* path) {
+  bool SettingsPath(BPath* path) const {
     if (find_directory(B_USER_SETTINGS_DIRECTORY, path) != B_OK)
       return false;
     if (path->Append("RChromium") != B_OK)
       return false;
     create_directory(path->Path(), 0755);
-    return path->Append("bookmarks") == B_OK;
+    return path->Append(file_name_) == B_OK;
   }
 
   void EnsureLoaded() {
@@ -803,6 +910,8 @@ class BookmarkStore {
   }
 
   BLocker lock_;
+  const char* file_name_;
+  size_t limit_;
   std::vector<Bookmark> items_;
   bool loaded_ = false;
 };
@@ -859,6 +968,7 @@ class BookmarkItem : public BStringItem {
 
 const uint32 kMsgBookmarkSearch = 'rchS';
 const uint32 kMsgBookmarkOpen = 'rchO';
+const uint32 kMsgHistoryClear = 'rchC';
 
 // Opening a bookmark calls this back on the bookmarks-window looper thread; the
 // shim Delegate hops to Chromium's UI thread itself.
@@ -870,13 +980,37 @@ class BookmarkOpener {
   ~BookmarkOpener() {}
 };
 
+// The bookmarks window, and with `history` set the history window: the same
+// date-grouped, searchable list over a different store, with the time of
+// each visit and a button that clears it.
 class BookmarksWindow : public BWindow {
  public:
-  explicit BookmarksWindow(BookmarkOpener* opener)
-      : BWindow(BRect(120, 120, 620, 520), "Bookmarks", B_TITLED_WINDOW,
-                B_ASYNCHRONOUS_CONTROLS),
-        opener_(opener) {
+  BookmarksWindow(BookmarkOpener* opener, bool history)
+      : BWindow(BRect(120, 120, 620, 520), history ? "History" : "Bookmarks",
+                B_TITLED_WINDOW, B_ASYNCHRONOUS_CONTROLS),
+        opener_(opener),
+        store_(history ? &UrlStore::History() : &UrlStore::Bookmarks()),
+        history_(history) {
     BRect bounds = Bounds();
+    // The window is drawn in the panel colour; without a background view
+    // the space around the controls would be left undrawn.
+    BView* background =
+        new BView(bounds, "background", B_FOLLOW_ALL_SIDES, B_WILL_DRAW);
+    background->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+    AddChild(background);
+
+    float list_bottom = bounds.bottom - Padding();
+    if (history_) {
+      BButton* clear = new BButton(BRect(0, 0, 10, 10), "clear",
+                                   "Clear history" B_UTF8_ELLIPSIS,
+                                   new BMessage(kMsgHistoryClear),
+                                   B_FOLLOW_RIGHT | B_FOLLOW_BOTTOM);
+      clear->ResizeToPreferred();
+      clear->MoveTo(bounds.right - Padding() - clear->Bounds().Width(),
+                    bounds.bottom - Padding() - clear->Bounds().Height());
+      background->AddChild(clear);
+      list_bottom = clear->Frame().top - Padding();
+    }
 
     BRect search_frame(Padding(), Padding(), bounds.right - Padding(),
                        Padding() + roundf(22.0f * UiScale()));
@@ -885,16 +1019,16 @@ class BookmarksWindow : public BWindow {
                                B_FOLLOW_LEFT_RIGHT | B_FOLLOW_TOP);
     search_->SetDivider(0.0f);
     search_->SetModificationMessage(new BMessage(kMsgBookmarkSearch));
-    AddChild(search_);
+    background->AddChild(search_);
 
     BRect list_frame(Padding(), search_frame.bottom + Padding(),
                      bounds.right - Padding() - B_V_SCROLL_BAR_WIDTH,
-                     bounds.bottom - Padding());
-    list_ = new BOutlineListView(list_frame, "bookmarks",
-                                 B_SINGLE_SELECTION_LIST, B_FOLLOW_ALL_SIDES);
+                     list_bottom);
+    list_ = new BOutlineListView(list_frame, "pages", B_SINGLE_SELECTION_LIST,
+                                 B_FOLLOW_ALL_SIDES);
     list_->SetInvocationMessage(new BMessage(kMsgBookmarkOpen));
-    AddChild(new BScrollView("scroller", list_, B_FOLLOW_ALL_SIDES, 0, false,
-                             true));
+    background->AddChild(new BScrollView("scroller", list_, B_FOLLOW_ALL_SIDES,
+                                         0, false, true));
 
     Rebuild();
   }
@@ -912,6 +1046,18 @@ class BookmarksWindow : public BWindow {
       case kMsgBookmarkOpen:
         OpenSelection();
         return;
+      case kMsgHistoryClear: {
+        BAlert* alert = new BAlert("clear history",
+                                   "Clear the whole browsing history?",
+                                   "Cancel", "Clear", NULL, B_WIDTH_AS_USUAL,
+                                   B_WARNING_ALERT);
+        alert->SetShortcut(0, B_ESCAPE);
+        if (alert->Go() == 1) {
+          store_->Clear();
+          Rebuild();
+        }
+        return;
+      }
       default:
         BWindow::MessageReceived(message);
     }
@@ -945,7 +1091,7 @@ class BookmarksWindow : public BWindow {
     while (BListItem* item = list_->RemoveItem(int32(0)))
       delete item;
 
-    std::vector<Bookmark> entries = BookmarkStore::Get().All();
+    std::vector<Bookmark> entries = store_->All();
     std::sort(entries.begin(), entries.end(), Newer);
 
     const std::string query =
@@ -960,22 +1106,66 @@ class BookmarksWindow : public BWindow {
       }
       const std::string group = DateGroupLabel(entry.when);
       if (group != open_group) {
-        list_->AddItem(new BStringItem(group.c_str(), 0, false));
+        // History opens with its days expanded: it is read newest first.
+        list_->AddItem(new BStringItem(group.c_str(), 0, history_));
         open_group = group;
       }
-      const std::string label =
+      std::string label =
           entry.title.empty() ? entry.url : entry.title + "  -  " + entry.url;
+      if (history_) {
+        char clock[16];
+        struct tm local;
+        if (localtime_r(&entry.when, &local) != NULL &&
+            strftime(clock, sizeof(clock), "%H:%M", &local) > 0) {
+          label = std::string(clock) + "  " + label;
+        }
+      }
       list_->AddItem(new BookmarkItem(label, entry.url));
     }
   }
 
   BookmarkOpener* opener_;
+  UrlStore* store_;
+  bool history_;
   BTextControl* search_ = NULL;
   BOutlineListView* list_ = NULL;
 };
 
 // The toolbar view: icon-only Back/Forward/Reload, the address field, then the
 // add-bookmark and open-bookmarks buttons at the right edge.
+// Esc in an empty address field puts the current page's URL back, so a
+// field cleared by mistake does not stay empty until the next navigation.
+class AddressEscapeFilter : public BMessageFilter {
+ public:
+  explicit AddressEscapeFilter(const std::string* url)
+      : BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, B_KEY_DOWN), url_(url) {}
+
+  filter_result Filter(BMessage* message, BHandler** target) override {
+    const char* bytes = NULL;
+    if (message->FindString("bytes", &bytes) != B_OK || bytes == NULL ||
+        bytes[0] != B_ESCAPE || bytes[1] != '\0')
+      return B_DISPATCH_MESSAGE;
+    BTextView* view = dynamic_cast<BTextView*>(*target);
+    if (view == NULL || view->TextLength() != 0 || url_->empty())
+      return B_DISPATCH_MESSAGE;
+    view->SetText(url_->c_str());
+    view->SelectAll();
+    return B_SKIP_MESSAGE;
+  }
+
+ private:
+  const std::string* url_;
+};
+
+void ShowDownloadsWindow();
+
+// Pages worth keeping in the history: not about:blank, data: or the like.
+bool IsHistoryURL(const std::string& url) {
+  return url.compare(0, 7, "http://") == 0 ||
+         url.compare(0, 8, "https://") == 0 ||
+         url.compare(0, 7, "file://") == 0;
+}
+
 class BrowserChromeView : public BView, public BookmarkOpener {
  public:
   BrowserChromeView(BRect frame, Delegate* delegate)
@@ -1016,6 +1206,7 @@ class BrowserChromeView : public BView, public BookmarkOpener {
                                 new BMessage(kMsgGo),
                                 B_FOLLOW_LEFT_RIGHT | B_FOLLOW_TOP);
     address_->SetDivider(0.0f);
+    address_->TextView()->AddFilter(new AddressEscapeFilter(&current_url_));
     AddChild(address_);
     address_left_ = x;
     Layout(Bounds().Width());
@@ -1024,6 +1215,8 @@ class BrowserChromeView : public BView, public BookmarkOpener {
   ~BrowserChromeView() override {
     if (bookmarks_window_ != NULL)
       bookmarks_window_->PostMessage(B_QUIT_REQUESTED);
+    if (history_window_ != NULL)
+      history_window_->PostMessage(B_QUIT_REQUESTED);
   }
 
   void AttachedToWindow() override {
@@ -1059,16 +1252,25 @@ class BrowserChromeView : public BView, public BookmarkOpener {
       case kMsgAddBookmark:
         // The star toggles: pressed in on a bookmarked page, and pressing
         // it again takes the bookmark away.
-        if (BookmarkStore::Get().Contains(current_url_))
-          BookmarkStore::Get().Remove(current_url_);
+        if (UrlStore::Bookmarks().Contains(current_url_))
+          UrlStore::Bookmarks().Remove(current_url_);
         else
-          BookmarkStore::Get().Add(current_url_, current_title_);
+          UrlStore::Bookmarks().Add(current_url_, current_title_);
         UpdateStar();
         if (bookmarks_window_ != NULL)
           bookmarks_window_->Refresh();
         return;
       case kMsgOpenBookmarks:
-        ShowBookmarks();
+        ShowMenu();
+        return;
+      case kMsgShowBookmarks:
+        ShowList(&bookmarks_window_, false);
+        return;
+      case kMsgShowHistory:
+        ShowList(&history_window_, true);
+        return;
+      case kMsgShowDownloads:
+        ShowDownloadsWindow();
         return;
       case kMsgInstall:
         if (delegate_ != NULL) {
@@ -1096,12 +1298,20 @@ class BrowserChromeView : public BView, public BookmarkOpener {
   }
 
   void UpdateStar() {
-    star_->SetLatched(BookmarkStore::Get().Contains(current_url_));
+    star_->SetLatched(UrlStore::Bookmarks().Contains(current_url_));
   }
 
   void SetAddress(const char* url) {
     current_url_ = url != NULL ? url : "";
     UpdateStar();
+    // Every page the window shows goes into the history, typed or followed.
+    // SetAddress() repeats for one page as it loads; only a change counts.
+    if (IsHistoryURL(current_url_) &&
+        !UrlStore::History().IsLatest(current_url_)) {
+      UrlStore::History().Add(current_url_, std::string());
+      if (history_window_ != NULL)
+        history_window_->Refresh();
+    }
     // Do not fight the user: a load finishing while they type must not replace
     // what is in the field.
     if (address_->TextView() != NULL && address_->TextView()->IsFocus())
@@ -1111,6 +1321,11 @@ class BrowserChromeView : public BView, public BookmarkOpener {
 
   void SetPageTitle(const char* title) {
     current_title_ = title != NULL ? title : "";
+    if (IsHistoryURL(current_url_)) {
+      UrlStore::History().SetTitle(current_url_, current_title_);
+      if (history_window_ != NULL)
+        history_window_->Refresh();
+    }
   }
 
   void SetLoading(bool is_loading) {
@@ -1203,16 +1418,32 @@ class BrowserChromeView : public BView, public BookmarkOpener {
   }
 
  private:
-  void ShowBookmarks() {
-    if (bookmarks_window_ == NULL)
-      bookmarks_window_ = new BookmarksWindow(this);
+  // The menu button: Bookmarks, History and Downloads, dropped below it.
+  void ShowMenu() {
+    BPopUpMenu* menu = new BPopUpMenu("menu", false, false);
+    menu->AddItem(new BMenuItem("Bookmarks" B_UTF8_ELLIPSIS,
+                                new BMessage(kMsgShowBookmarks)));
+    menu->AddItem(new BMenuItem("History" B_UTF8_ELLIPSIS,
+                                new BMessage(kMsgShowHistory)));
+    menu->AddItem(new BMenuItem("Downloads" B_UTF8_ELLIPSIS,
+                                new BMessage(kMsgShowDownloads)));
+    menu->SetTargetForItems(this);
+    menu->SetAsyncAutoDestruct(true);
+    const BRect frame = bookmarks_->ConvertToScreen(bookmarks_->Bounds());
+    // Below the button; the menu moves itself left to stay on screen.
+    menu->Go(BPoint(frame.left, frame.bottom + 1), true, true, frame, true);
+  }
+
+  void ShowList(BookmarksWindow** window, bool history) {
+    if (*window == NULL)
+      *window = new BookmarksWindow(this, history);
     else
-      bookmarks_window_->Refresh();
-    if (bookmarks_window_->Lock()) {
-      if (bookmarks_window_->IsHidden())
-        bookmarks_window_->Show();
-      bookmarks_window_->Activate(true);
-      bookmarks_window_->Unlock();
+      (*window)->Refresh();
+    if ((*window)->Lock()) {
+      if ((*window)->IsHidden())
+        (*window)->Show();
+      (*window)->Activate(true);
+      (*window)->Unlock();
     }
   }
 
@@ -1231,8 +1462,43 @@ class BrowserChromeView : public BView, public BookmarkOpener {
       (*it)->MoveTo(x, top);
     }
     const float address_width = width - address_left_ - Padding() - right_block;
+    // BTextControl sizes itself to its font, which left it shorter than the
+    // buttons beside it (at 2x, visibly so). Give it the buttons' top and
+    // height, and centre the line inside.
+    address_->MoveTo(address_left_, top);
     address_->ResizeTo(address_width > 40.0f ? address_width : 40.0f,
-                       address_->Bounds().Height());
+                       ButtonSize() - 1);
+    CenterAddressText();
+  }
+
+  void CenterAddressText() {
+    BTextView* text = address_->TextView();
+    if (text == NULL)
+      return;
+    // BTextControl::FrameResized() only follows a width change; the text
+    // view, and the frame stroked 2 px around it, keep the old height.
+    BRect frame = address_->Bounds();
+    frame.InsetBy(2.0f, 2.0f);
+    text->MoveTo(frame.LeftTop());
+    text->ResizeTo(frame.Width(), frame.Height());
+    address_->Invalidate();
+    font_height fh;
+    text->GetFontHeight(&fh);
+    const float line = ceilf(fh.ascent + fh.descent + fh.leading);
+    const float free = text->Bounds().Height() - line;
+    const float inset = free > 0.0f ? floorf(free / 2.0f) : 0.0f;
+    float left = 0, top = 0, right = 0, bottom = 0;
+    text->GetInsets(&left, &top, &right, &bottom);
+    text->SetInsets(left, inset, right, 0.0f);
+    // SetInsets() only records the insets. Outside the layout system the text
+    // rect moves to them in FrameResized(), which returns early for
+    // BTextControl's text view because it is resizable; SetTextRect() resets
+    // the rect from the insets either way.
+    BRect rect = text->Bounds().OffsetToCopy(B_ORIGIN);
+    rect.left += left;
+    rect.top += inset;
+    rect.right -= right;
+    text->SetTextRect(rect);
   }
 
   ChromeButton* AddButton(float* x,
@@ -1264,6 +1530,7 @@ class BrowserChromeView : public BView, public BookmarkOpener {
   std::string current_url_;
   std::string current_title_;
   BookmarksWindow* bookmarks_window_ = NULL;
+  BookmarksWindow* history_window_ = NULL;
   std::vector<ActionButton*> actions_;
 };
 
@@ -1297,6 +1564,10 @@ class ShimWindow : public BWindow, public NativeWindow {
       chrome_ = new BrowserChromeView(chrome_frame, delegate);
       AddChild(chrome_);
       content.top = ChromeHeight();
+      // A new tab in other browsers; here a new window, since there are no
+      // tabs. The window sees these before the page does.
+      AddShortcut('N', B_COMMAND_KEY, new BMessage(kMsgNewWindow));
+      AddShortcut('T', B_COMMAND_KEY, new BMessage(kMsgNewWindow));
     }
     view_ = new ShimView(content, delegate);
     AddChild(view_);
@@ -1314,7 +1585,18 @@ class ShimWindow : public BWindow, public NativeWindow {
     return false;
   }
 
+  // For ShimApplication::QuitRequested().
+  Delegate* ShimDelegate() { return delegate_; }
+
   void WindowActivated(bool active) { delegate_->OnActivated(active); }
+
+  void MessageReceived(BMessage* message) {
+    if (message->what == kMsgNewWindow) {
+      delegate_->OnNewWindow();
+      return;
+    }
+    BWindow::MessageReceived(message);
+  }
 
   void FrameMoved(BPoint origin) {
     BRect c = ContentFrame();
@@ -1888,6 +2170,71 @@ class DownloadsWindow : public BWindow {
 BLocker g_downloads_lock("rchromium downloads");
 DownloadsWindow* g_downloads_window = NULL;
 
+// From the toolbar menu: the downloads window, empty if nothing has been
+// downloaded yet.
+void ShowDownloadsWindow() {
+  BAutolock guard(g_downloads_lock);
+  if (g_downloads_window == NULL) {
+    g_downloads_window = new DownloadsWindow();
+    g_downloads_window->Show();
+    return;
+  }
+  if (g_downloads_window->Lock()) {
+    if (g_downloads_window->IsHidden())
+      g_downloads_window->Show();
+    g_downloads_window->Activate(true);
+    g_downloads_window->Unlock();
+  }
+}
+
+
+// At system shutdown: tell every browser window to close, as its close box
+// would, give Chromium 2.5 s to write its profile, then leave. Any other quit
+// request is BApplication's.
+bool ShimApplication::QuitRequested() {
+  bool shutdown = false;
+  BMessage* message = CurrentMessage();
+  if (message == NULL || message->FindBool("_shutdown_", &shutdown) != B_OK
+      || !shutdown) {
+    return BApplication::QuitRequested();
+  }
+  std::vector<ShimWindow*> windows;
+  for (int32 i = 0;; i++) {
+    BWindow* window = WindowAt(i);
+    if (window == NULL)
+      break;
+    ShimWindow* shim = dynamic_cast<ShimWindow*>(window);
+    if (shim != NULL)
+      windows.push_back(shim);
+  }
+  // The delegates post to Chromium's UI thread, which may need the
+  // application (a window lock) to finish; this looper is not coming back.
+  Unlock();
+  for (size_t i = 0; i < windows.size(); i++)
+    windows[i]->ShimDelegate()->OnQuitRequested();
+  for (int i = 0; i < 25; i++)
+    snooze(100000);
+  fprintf(stderr,
+          "R Chromium: still running 2.5 s into the system shutdown, exiting\n");
+  _exit(0);
+  return false;
+}
+
+// Out of memory. One alert at a time: a page that keeps running out would
+// otherwise stack them up.
+std::atomic<int32> g_oom_alert_up(0);
+
+int32 OutOfMemoryAlertThread(void* data) {
+  std::string* text = static_cast<std::string*>(data);
+  BAlert* alert = new BAlert("Not enough memory", text->c_str(), "OK", NULL,
+                             NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
+  delete text;
+  alert->SetShortcut(0, B_ESCAPE);
+  alert->Go();
+  g_oom_alert_up.store(0);
+  return 0;
+}
+
 }  // namespace
 
 extern "C" void HaikuShimSetDownloadCancelHandler(
@@ -2064,6 +2411,33 @@ bool HaikuShimSetFileIcon(const char* path,
     if (info.SetIcon(&bitmap, which[i]) == B_OK) any = true;
   }
   return any;
+}
+
+extern "C" void HaikuShimNotifyOutOfMemory(const char* page) {
+  if (be_app == NULL)
+    return;
+  int32 expected = 0;
+  if (!g_oom_alert_up.compare_exchange_strong(expected, 1))
+    return;
+  std::string* text = new std::string(
+      "There is not enough memory to show this page, so it was stopped.");
+  if (page != NULL && page[0] != '\0') {
+    text->append("\n\n");
+    text->append(page);
+  }
+  text->append(
+      "\n\nClose some windows or applications to free memory, then press "
+      "Reload.");
+  thread_id thread = spawn_thread(OutOfMemoryAlertThread,
+                                  "out of memory alert", B_NORMAL_PRIORITY,
+                                  text);
+  if (thread < B_OK) {
+    delete text;
+    g_oom_alert_up.store(0);
+    return;
+  }
+  if (resume_thread(thread) != B_OK)
+    g_oom_alert_up.store(0);
 }
 
 }  // namespace haiku_shim

@@ -156,6 +156,7 @@ class HaikuWindow : public PlatformWindow {
   void OnToolbarReloadOrStop();
   void OnToolbarNavigateToURL(std::string text);
   void OnToolbarInstall();
+  void OnToolbarNewWindow();
   void OnToolbarExtensionAction(std::string id, const gfx::Rect& anchor);
   void SetToolbarAddress(const std::string& url);
   void SetToolbarTitle(const std::string& title);

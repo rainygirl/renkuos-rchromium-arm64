@@ -81,6 +81,11 @@ python3 "$HERE/port-shell-downloads.py" "$SRC"
 # ones, and renderers built against the old value died on newer images.
 python3 "$HERE/port-rlimit.py" "$SRC"
 
+# Out of memory: a renderer exits with 79, read as TERMINATION_STATUS_OOM,
+# and the shell says so (OutOfMemoryObserver, HaikuShimNotifyOutOfMemory)
+# instead of leaving a white page.
+python3 "$HERE/port-oom-exit.py" "$SRC"
+
 for f in $(cd "$HERE/files" && find . -type f); do
 	mkdir -p "$SRC/$(dirname "${f#./}")"
 	cp "$HERE/files/${f#./}" "$SRC/${f#./}"

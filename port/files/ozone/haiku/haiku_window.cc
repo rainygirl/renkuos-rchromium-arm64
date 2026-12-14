@@ -349,10 +349,11 @@ void HaikuWindow::SetInputMethodRect(const gfx::Rect& screen_dip) {
   if (!window_) {
     return;
   }
-  // bounds_ is the content view's frame on the screen, in pixels.
+  // Chromium's "screen" coordinates in this port are the content view's own
+  // (a caret at the page's top left comes out near 0,0, wherever the window
+  // is), so they go to the shim as they are; it adds the view's position.
   const gfx::Rect px = delegate_->ConvertRectToPixels(screen_dip);
-  window_->SetInputMethodRectWindow(px.x() - bounds_.x(), px.y() - bounds_.y(),
-                                    px.width(), px.height());
+  window_->SetInputMethodRectWindow(px.x(), px.y(), px.width(), px.height());
 }
 
 // static
@@ -401,6 +402,12 @@ void HaikuWindow::OnToolbarNavigateToURL(std::string text) {
 void HaikuWindow::OnToolbarInstall() {
   if (HaikuToolbarObserver* obs = GetHaikuToolbarObserver(widget_)) {
     obs->OnInstall();
+  }
+}
+
+void HaikuWindow::OnToolbarNewWindow() {
+  if (HaikuToolbarObserver* obs = GetHaikuToolbarObserver(widget_)) {
+    obs->OnNewWindow();
   }
 }
 
@@ -589,6 +596,10 @@ void HaikuDownloadsUpdate(uint32_t id,
   haiku_shim::HaikuShimDownloadUpdate(id, file_name.c_str(), full_path.c_str(),
                                       received, total, bytes_per_second,
                                       shim_state);
+}
+
+void HaikuNotifyOutOfMemory(const std::string& page) {
+  haiku_shim::HaikuShimNotifyOutOfMemory(page.c_str());
 }
 
 bool HaikuSetFileIcon(const std::string& path,

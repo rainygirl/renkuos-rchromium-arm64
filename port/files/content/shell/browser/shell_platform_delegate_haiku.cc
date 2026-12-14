@@ -39,6 +39,8 @@
 #include "content/browser/manifest/manifest_manager_host.h"
 #include "content/public/browser/page.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_observer.h"
+#include "base/process/kill.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
 #include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -367,6 +369,29 @@ void DoInstall(WebContents* web_contents,
   }
 }
 
+// One per Shell. A renderer that runs out of memory exits with a code that
+// reads as TERMINATION_STATUS_OOM (port-oom-exit.py); the page would
+// otherwise just stay white, so say what happened. The window stays, and
+// Reload starts a new renderer.
+class OutOfMemoryObserver final : public content::WebContentsObserver {
+ public:
+  explicit OutOfMemoryObserver(content::WebContents* contents)
+      : content::WebContentsObserver(contents) {}
+
+  void PrimaryMainFrameRenderProcessGone(
+      base::TerminationStatus status) override {
+    if (status != base::TERMINATION_STATUS_OOM) {
+      return;
+    }
+    std::string page = base::UTF16ToUTF8(web_contents()->GetTitle());
+    if (page.empty()) {
+      page = web_contents()->GetLastCommittedURL().host();
+    }
+    LOG(ERROR) << "[RCH] renderer ran out of memory: " << page;
+    ui::HaikuNotifyOutOfMemory(page);
+  }
+};
+
 // One per Shell. Receives toolbar events (on the UI thread, posted by the
 // ozone bridge) and turns them into Shell navigation.
 class ShellToolbarObserver final : public ui::HaikuToolbarObserver {
@@ -427,7 +452,18 @@ class ShellToolbarObserver final : public ui::HaikuToolbarObserver {
         contents));
   }
 
-  // Add/show bookmarks live entirely in the shim's toolbar now (BookmarkStore
+  // A new window on content_shell's start page, in the same profile, so it
+  // shares cookies and sign-ins with this one.
+  void OnNewWindow() override {
+    if (shell_ == nullptr || shell_->web_contents() == nullptr) {
+      return;
+    }
+    Shell::CreateNewWindow(shell_->web_contents()->GetBrowserContext(),
+                           GURL("https://www.google.com/"), nullptr,
+                           gfx::Size());
+  }
+
+  // Add/show bookmarks live entirely in the shim's toolbar now (UrlStore
   // + BookmarksWindow), so the delegate only needs to navigate.
 
  private:
@@ -529,6 +565,7 @@ struct ShellPlatformDelegate::ShellData {
   std::unique_ptr<HostResizeObserver> resize_observer;
   std::unique_ptr<HostCloseObserver> close_observer;
   std::unique_ptr<ShellToolbarObserver> toolbar_observer;
+  std::unique_ptr<OutOfMemoryObserver> oom_observer;
   // Enabled state Shell reports one button at a time; the shim wants both.
   bool back_enabled = false;
   bool forward_enabled = false;
@@ -648,6 +685,8 @@ void ShellPlatformDelegate::SetContents(Shell* shell) {
   extensions::ShellExtensions::WebContentsCreated(shell->web_contents());
 
   ShellData& shell_data = shell_data_map_[shell];
+  shell_data.oom_observer =
+      std::make_unique<OutOfMemoryObserver>(shell->web_contents());
   aura::Window* content = shell->web_contents()->GetNativeView();
   aura::Window* parent = shell_data.aura->host()->window();
   if (!parent->Contains(content)) {

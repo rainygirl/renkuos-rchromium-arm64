@@ -100,6 +100,10 @@ class Delegate {
                              bool confirmed,
                              int key_mark) {}
 
+  // Command+N or Command+T in a window with the toolbar: open a new browser
+  // window. Appended last, like the callbacks above.
+  virtual void OnNewWindow() {}
+
  protected:
   // Not virtual on purpose: the shim never owns or destroys a delegate.
   ~Delegate() {}
@@ -233,6 +237,11 @@ void HaikuShimDownloadUpdate(unsigned int id,
 
 // Opens a folder in Tracker, or the folder holding a file.
 void HaikuShimShowInTracker(const char* path);
+
+// Any thread. Tells the user that a page could not be shown because memory
+// ran out (its renderer exited out of memory); `page` names it, and may be
+// empty. At most one such alert is up at a time.
+void HaikuShimNotifyOutOfMemory(const char* page);
 
 }  // extern "C"
 

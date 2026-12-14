@@ -66,6 +66,7 @@ class HaikuEventBridge : public haiku_shim::Delegate {
   void OnReloadOrStop() override;
   void OnNavigateToURL(const char* utf8) override;
   void OnInstall() override;
+  void OnNewWindow() override;
   void OnExtensionActionClicked(const char* id,
                                 float x,
                                 float y,
