@@ -243,6 +243,26 @@ survived this round trip.
   absolute sysroot path in `DT_NEEDED`; `patchelf` can cut it down to the
   basename.
 
+**The launcher.** `apps/RChromium/R Chromium` in both packages is
+`packaging/rchromium-launcher.sh`, with `packaging/update-check.sh` next to it
+(the update notice; see README.md). To ship a change to only these files,
+make the next revision from the published package instead of rebuilding:
+
+```sh
+PACKAGE_TOOL=<package> packaging/replace-in-hpkg.sh \
+    rchromium-154.0.8036.0-33-arm64.hpkg 34 out \
+    "apps/RChromium/R Chromium=packaging/rchromium-launcher.sh" \
+    "apps/RChromium/update-check.sh=packaging/update-check.sh"
+```
+
+It writes over the old launcher in place, so the launcher keeps its icon,
+type and signature attributes, and it keeps the old package's compression
+unless `HPKG_COMPRESSION=zlib|zstd` says otherwise. The published arm64 -33
+is zstd, against the zlib rule above, and installs; x86_64 -24 is zlib. The Linux build of
+`package` keeps attributes only through the attribute emulation of its own
+Haiku build tree, so run it inside that build container; check with
+`package list -a`.
+
 Maintainers publish releases.
 
 To make a GitHub release from packages that are already published, so that

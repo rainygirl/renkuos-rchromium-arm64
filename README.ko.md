@@ -121,6 +121,18 @@ rchromium https://news.naver.com
   Cancel, Show in folder, Clear finished 버튼이 있습니다. 다운로드가 끝나면
   Tracker에서 그 폴더가 열립니다.
 
+### 업데이트 알림
+
+R Chromium을 실행하면 런처가 백그라운드에서, 하루에 한 번까지만, 패키지
+저장소에 이 아키텍처용 더 새로운 `rchromium`이 있는지 확인합니다. 있으면
+알림으로 알려 줍니다. R AppMarket에서, 또는 `pkgman update rchromium`으로
+업데이트하면 됩니다. 시작은 확인을 기다리지 않고, 네트워크가 없으면 아무
+표시도 하지 않습니다. `curl`, `wget`, `python3` 중 하나와 패키지로 한 설치가
+필요합니다(tarball 설치에는 비교할 패키지 버전이 없습니다). 끄려면
+`~/config/settings/rchromium/launcher.conf`에 `update_check=off`를 넣거나
+`RCH_UPDATE_CHECK=0`을 설정하세요. 마지막 확인 시각은
+`~/config/settings/rchromium/last-update-check`에 남습니다.
+
 ## 제거
 
 ```sh

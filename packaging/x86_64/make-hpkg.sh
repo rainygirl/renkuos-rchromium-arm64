@@ -28,22 +28,11 @@ cp -R "$DIST"/. "$APP/"
 rm -f "$APP"/*.log
 cp "$HERE/assets/rchromium.hvif" "$APP/"
 
-# The launcher. content_shell resolves its resources next to itself, and %A/lib
-# is where libchromium_haiku.so and libtest_trace_processor.so are.
-cat > "$APP/R Chromium" <<'EOF'
-#!/bin/sh
-self="$(readlink -f "$0" 2>/dev/null || echo "$0")"
-cd "$(dirname "$self")" || exit 1
-# An ssh session starts with LIBRARY_PATH unset, which would hide /boot/system/lib.
-LIBRARY_PATH="$PWD/lib:${LIBRARY_PATH:-/boot/home/config/non-packaged/lib:/boot/home/config/lib:/boot/system/non-packaged/lib:/boot/system/lib}"
-export LIBRARY_PATH
-ulimit -n 8192 2>/dev/null
-# No video capture backend on Haiku: the fake device keeps pages that list
-# media devices from dereferencing a missing factory.
-exec ./content_shell --ozone-platform=haiku \
-	--disable-gpu --in-process-gpu --disable-gpu-compositing \
-	--use-fake-device-for-media-stream "$@"
-EOF
+# The launcher (packaging/rchromium-launcher.sh, the one the published
+# packages carry) and the update notice it starts.
+cp "$HERE/packaging/rchromium-launcher.sh" "$APP/R Chromium"
+cp "$HERE/packaging/update-check.sh" "$APP/update-check.sh"
+chmod 755 "$APP/update-check.sh"
 chmod 755 "$APP/R Chromium" "$APP/content_shell"
 chmod -R a+rX "$APP"
 

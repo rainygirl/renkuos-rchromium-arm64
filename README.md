@@ -126,6 +126,19 @@ rchromium https://news.naver.com
   with Cancel, Show in folder and Clear finished; when a download completes,
   the folder opens in Tracker.
 
+### Update notice
+
+When R Chromium starts, the launcher checks in the background, at most once a
+day, whether the package repository has a newer `rchromium` for this
+architecture. If it does, a notification says so; update in R AppMarket, or
+with `pkgman update rchromium`. Startup never waits for the check, and it is
+silent when there is no network. It needs `curl`, `wget` or `python3`, and an
+install from the package (the tarball install has no package version to
+compare). To switch it off, put `update_check=off` in
+`~/config/settings/rchromium/launcher.conf`, or set `RCH_UPDATE_CHECK=0`. The
+time of the last check is kept in
+`~/config/settings/rchromium/last-update-check`.
+
 ## Uninstall
 
 ```sh

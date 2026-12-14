@@ -125,6 +125,18 @@ rchromium https://news.naver.com
   Cancel、Show in folder、Clear finished があります。完了すると Tracker で
   そのフォルダが開きます。
 
+### 更新のお知らせ
+
+R Chromium を起動すると、ランチャーがバックグラウンドで (1 日に 1 回まで)
+パッケージリポジトリにこのアーキテクチャ向けの新しい `rchromium` があるかを
+確かめ、あれば通知で知らせます。R AppMarket か `pkgman update rchromium` で
+更新してください。起動は確認を待たず、ネットワークがなければ何も表示しません。
+`curl`・`wget`・`python3` のいずれかと、パッケージからのインストールが必要です
+(tarball のインストールには比べるパッケージのバージョンがありません)。
+止めるには `~/config/settings/rchromium/launcher.conf` に `update_check=off` と
+書くか、`RCH_UPDATE_CHECK=0` を設定します。最後に確かめた時刻は
+`~/config/settings/rchromium/last-update-check` に残ります。
+
 ## アンインストール
 
 ```sh
