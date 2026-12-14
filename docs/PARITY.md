@@ -1,0 +1,47 @@
+# Feature parity across the R Chromium ports
+
+R Chromium is built from two source trees:
+
+| Port | Chromium | Repository | Port scripts |
+| --- | --- | --- | --- |
+| arm64 | 154 | this one | `port/` |
+| x86_64 | 154 | this one (was `renkuos-rchromium-x86_64`) | `port/` + `port/port-x64.py` |
+| 32-bit x86 (x86_gcc2) | 114 | [renkuos-rchromium-x86](https://github.com/rainygirl/renkuos-rchromium-x86) | `chromium114_port/port/` |
+
+arm64 and x86_64 share every line of `port/`, so a fix there reaches both.
+Chromium 114 and 154 differ too much to share patches: a feature lands in
+each tree separately, as its own port script. This table is how the two are
+kept in step. When a user-visible feature or fix lands in one tree, add a
+row, and fill in the other column with the commit that brings it there, or
+with why it is not needed.
+
+Checked 2026-12-14 against the port scripts of both trees.
+
+| Feature | 154 (arm64, x86_64) | 114 (x86) | Notes |
+| --- | --- | --- | --- |
+| BeAPI toolbar, bookmarks window | yes | yes | Same design and on-disk bookmark format; separate code. |
+| Star shows a page is bookmarked | yes (fa33623) | yes (-19) | |
+| Downloads to `~/Downloads`, progress window | yes (`port-shell-downloads.py`) | yes (`port-shell-downloads.py`, -19) | |
+| Input method composition, `isComposing`, keyCode 229 | yes (aca2bde) | yes (-18) | Needed by the Korean IME. |
+| Links of other schemes handed to Haiku (`slack:`, `mailto:`) | yes (`port-shell-external-protocol.py`) | yes | |
+| `--rch-load-first` | yes (`port-shell-load-first.py`) | yes | Used by R Slack, R Twitter. |
+| `RCH_NO_TOOLBAR`, `RCH_APP_NAME`, close box | yes | yes | |
+| Install a web app as a Haiku application | yes | yes | |
+| Mouse wheel and two-finger scrolling | yes | yes | |
+| User agent names Chromium on Haiku | yes (`port-shell-user-agent.py`) | yes | |
+| `--user-agent=` honoured | not needed | yes (`port-shell-ua-switch.py`) | 114 needs it because Slack refuses Chrome < 138; 154 is new enough. |
+| WebHID service for Haiku (x.com sign-in) | yes (`port-hid-haiku.py`) | yes (`port-hid-haiku.py`) | |
+| Extensions (Manifest V3, toolbar buttons) | yes | yes, without `chrome.cookies` | `port-extensions.py` in 114 explains the gap. |
+| Renderers drop root | yes | yes (`port-sandbox.py`) | |
+| CJK, Arabic, colour emoji fonts | bundled | bundled | |
+| Interactive window resize reflows the page | yes (`HostResizeObserver`) | yes (0b99cc5, `ShellContentFillLayoutManager`) | Same bug, fixed independently. |
+| Haiku UI scale (Retina) | yes (d01649c) | not needed | HiDPI (R Retina) is x86_64 and arm64 only. |
+| Either `RLIM_INFINITY` accepted | yes (`port-rlimit.py`) | not needed | Only 64-bit Haiku changed the value. The x86_64 package built before 2026-11-09 needs a rebuild. |
+| reCAPTCHA timers stretched on slow CPUs | no | yes (`port-recaptcha-time.py`) | Written for the VAIO P's Atom. Port it if a slow 64-bit machine shows "reCAPTCHA Timeout". |
+| H.264 video, GMA500 hardware decode | no | yes (`port-video.py`, `port-msvdx.py`) | GMA500 is 32-bit hardware. |
+| 2 MB data pipes reduced | no | yes (`port-datapipe-size.py`) | Low-memory machines only. |
+
+## Open items
+
+- Rebuild and republish the x86_64 package so it carries `port-rlimit.py`.
+- `chrome.cookies` for extensions on 114.

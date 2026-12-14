@@ -1,16 +1,35 @@
-# R Chromium -- arm64 (AArch64)
+# R Chromium -- arm64、x86_64
 
 [English](README.md) | **日本語** | [한국어](README.ko.md)
 
-Haiku/AArch64 (Apple Silicon やその他の arm64 マシン) でネイティブに動作する
-Chromium です。戻る/進む/再読み込み、アドレス欄、ブックマークからなる BeAPI
-ツールバー付きです。Noto Sans CJK を同梱しているので、日本語・韓国語・中国語の
-ページが追加フォントなしで表示されます。RENKU arm64 イメージ (TLSDESC ローダーパッチを適用した
-Haiku arm64) で動作し、素の Haiku arm64 イメージではロードできません。
+64 ビット Haiku -- AArch64 (Apple Silicon やその他の arm64 マシン) と x86_64 --
+でネイティブに動作する Chromium 154 です。戻る/進む/再読み込み、アドレス欄、
+ブックマークからなる BeAPI ツールバー付きです。Noto Sans CJK、Noto Sans Arabic、
+Noto Color Emoji を同梱しているので、日本語・韓国語・中国語・アラビア語のページと
+カラー絵文字が追加フォントなしで表示されます。arm64 では RENKU arm64 イメージ
+(TLSDESC ローダーパッチを適用した Haiku arm64) で動作し、素の Haiku arm64
+イメージではロードできません。x86_64 では素の Haiku でそのまま動作します。
+
+どちらのビルドもこのリポジトリから作ります。x86_64 ビルドは以前
+[renkuos-rchromium-x86_64](https://github.com/rainygirl/renkuos-rchromium-x86_64)
+にありました。32 ビット x86 は
+[renkuos-rchromium-x86](https://github.com/rainygirl/renkuos-rchromium-x86) を
+ご覧ください。ポートごとの機能の比較は [docs/PARITY.md](docs/PARITY.md) にあります。
 
 ![Haiku arm64 デスクトップで news.naver.com を描画する R Chromium](docs/images/screenshot-naver.png)
 
-## pkgman でインストール
+## x86_64 にインストール
+
+```sh
+pkgman add-repo https://pkgman.rainygirl.com/x86_64
+pkgman install rchromium
+```
+
+再起動は不要です。pkgman が既存のリポジトリ項目を上書きするか尋ねたら yes と
+答えてください。下の `sh install.sh` も同じことをし、実行したマシンに合う
+リポジトリを選びます。ここから下のインストール手順は arm64 用です。
+
+## pkgman でインストール (arm64)
 
 R Chromium は `pkgman.rainygirl.com` パッケージリポジトリで公開しています。
 デバイスで Terminal を開いて入力します:

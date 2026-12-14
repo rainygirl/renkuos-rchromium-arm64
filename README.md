@@ -1,17 +1,35 @@
-# R Chromium -- arm64 (AArch64)
+# R Chromium -- arm64 and x86_64
 
 **English** | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-Chromium running natively on Haiku/AArch64 -- Apple Silicon and other arm64
-machines -- with a BeAPI toolbar: back/forward/reload, an address field, and
-bookmarks. Noto Sans CJK, Noto Sans Arabic and Noto Color Emoji are bundled,
-so Korean, Japanese, Chinese and Arabic pages, and colour emoji, render
-without extra fonts. It runs on the RENKU arm64 image (Haiku arm64 with the TLSDESC
-loader patch); stock Haiku arm64 images cannot load it.
+Chromium 154 running natively on 64-bit Haiku -- AArch64 (Apple Silicon and
+other arm64 machines) and x86_64 -- with a BeAPI toolbar: back/forward/reload,
+an address field, and bookmarks. Noto Sans CJK, Noto Sans Arabic and Noto
+Color Emoji are bundled, so Korean, Japanese, Chinese and Arabic pages, and
+colour emoji, render without extra fonts. On arm64 it runs on the RENKU arm64
+image (Haiku arm64 with the TLSDESC loader patch); stock Haiku arm64 images
+cannot load it. On x86_64 a stock Haiku system runs it.
+
+Both builds come from this repository; the x86_64 one used to live in
+[renkuos-rchromium-x86_64](https://github.com/rainygirl/renkuos-rchromium-x86_64).
+For 32-bit x86 see [renkuos-rchromium-x86](https://github.com/rainygirl/renkuos-rchromium-x86);
+[docs/PARITY.md](docs/PARITY.md) tracks what each port has.
 
 ![R Chromium rendering news.naver.com on the Haiku arm64 desktop](docs/images/screenshot-naver.png)
 
-## Install with pkgman
+## Install on x86_64
+
+```sh
+pkgman add-repo https://pkgman.rainygirl.com/x86_64
+pkgman install rchromium
+```
+
+No reboot is needed. If pkgman asks whether to overwrite an existing
+repository entry, answer yes. `sh install.sh` (below) does the same and picks
+the repository for the machine it runs on. The rest of this section is about
+arm64.
+
+## Install with pkgman (arm64)
 
 R Chromium is published in the `pkgman.rainygirl.com` package repository.
 Open Terminal on the device:

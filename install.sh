@@ -1,17 +1,20 @@
 #!/bin/sh
 #
-# Installs R Chromium (arm64) on Haiku with pkgman. Run on the device itself.
+# Installs R Chromium on Haiku arm64 or x86_64 with pkgman. Run on the device
+# itself.
 #
 #   sh install.sh                install (or update) R Chromium
+#   sh install.sh --hpkg FILE    install a local rchromium-*.hpkg instead
 #   sh install.sh --uninstall    remove it again
-#   sh install.sh --tarball ...  old path: unpack the release tarball with
-#                                install.py (needs python3; see --help there)
+#   sh install.sh --tarball ...  arm64 only, old path: unpack the release
+#                                tarball with install.py (needs python3)
 #   sh install.sh --url BASE     use another repository host
 #
-# R Chromium needs two fixes in the kernel and the runtime loader that the
-# RenkuOS nightly arm64 image does not carry. The "arm64-system" repository
-# publishes a "haiku" system package with both; installing rchromium pulls it
-# in, and it takes effect after a reboot.
+# On arm64, R Chromium needs two fixes in the kernel and the runtime loader
+# that the RenkuOS nightly arm64 image does not carry. The "arm64-system"
+# repository publishes a "haiku" system package with both; installing
+# rchromium pulls it in, and it takes effect after a reboot. x86_64 needs no
+# such fixes: a stock Haiku x86_64 system runs it.
 #
 # Only tools present on the minimum image are used: no sed, grep, curl, wget
 # or python3. openssl is the one network client every image has.
@@ -19,6 +22,7 @@ set -e
 
 BASE="${RCHROMIUM_REPO_BASE:-https://pkgman.rainygirl.com}"
 MODE=install
+HPKG=
 
 info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
@@ -27,20 +31,23 @@ die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--uninstall) MODE=uninstall; shift ;;
+		--hpkg) [ $# -ge 2 ] || die "--hpkg needs a file"; HPKG="$2"; shift 2 ;;
 		--tarball) shift; exec python3 "$(dirname "$0")/install.py" "$@" ;;
 		--url) BASE="${2%/}"; shift 2 ;;
 		--url=*) BASE="${1#--url=}"; BASE="${BASE%/}"; shift ;;
 		-h|--help)
 			cat <<'EOF'
-Installs R Chromium (arm64) on Haiku with pkgman.
+Installs R Chromium on Haiku arm64 or x86_64 with pkgman.
 
   sh install.sh                install (or update) R Chromium
+  sh install.sh --hpkg FILE    install a local rchromium-*.hpkg instead
   sh install.sh --uninstall    remove it again
-  sh install.sh --tarball ...  unpack the release tarball with install.py instead
+  sh install.sh --tarball ...  arm64: unpack the release tarball with install.py
   sh install.sh --url BASE     use another repository host
 
-Reboot after the first install: it replaces the "haiku" system package with
-one that has the kernel and runtime loader fixes R Chromium needs.
+On arm64, reboot after the first install: it replaces the "haiku" system
+package with one that has the kernel and runtime loader fixes R Chromium
+needs. x86_64 needs no reboot.
 EOF
 			exit 0 ;;
 		*) die "unknown option: $1 (try --help)" ;;
@@ -52,7 +59,22 @@ command -v pkgman >/dev/null 2>&1 || die "pkgman not found - run this on Haiku."
 if [ "$MODE" = uninstall ]; then
 	info "removing rchromium"
 	pkgman uninstall -y rchromium < /dev/null
-	info "removed. The patched haiku system package stays; it is harmless."
+	info "removed. A patched haiku system package (arm64) stays; it is harmless."
+	exit 0
+fi
+
+ARCH=$(uname -m)
+case "$ARCH" in
+	arm64|aarch64) ARCH=arm64 ;;
+	x86_64) ;;
+	*) die "R Chromium here is for arm64 and x86_64; this machine is $ARCH (32-bit x86: see rainygirl/renkuos-rchromium-x86)" ;;
+esac
+
+if [ -n "$HPKG" ]; then
+	[ -f "$HPKG" ] || die "no such file: $HPKG"
+	info "installing $HPKG"
+	pkgman install -y "$HPKG" < /dev/null
+	info "installed. Find R Chromium in Deskbar -> Applications, or run: rchromium <URL>"
 	exit 0
 fi
 
@@ -112,19 +134,22 @@ add_repo() {
 	esac
 }
 
-info "registering $BASE/arm64"
-add_repo "$BASE/arm64" || die "could not add $BASE/arm64"
-info "registering $BASE/arm64-system"
-add_repo "$BASE/arm64-system" || die "could not add $BASE/arm64-system"
+info "registering $BASE/$ARCH"
+add_repo "$BASE/$ARCH" || die "could not add $BASE/$ARCH"
+if [ "$ARCH" = arm64 ]; then
+	info "registering $BASE/arm64-system"
+	add_repo "$BASE/arm64-system" || die "could not add $BASE/arm64-system"
+fi
 pkgman refresh < /dev/null || warn "pkgman refresh reported an error; continuing"
 
 # --- install ----------------------------------------------------------------
-haiku_before="$(ls /system/packages/haiku-*.hpkg 2>/dev/null)"
+# "|| :" so a missing match does not end the script under set -e.
+haiku_before="$(ls /system/packages/haiku-*.hpkg 2>/dev/null || :)"
 
 info "installing rchromium"
 pkgman install -y rchromium < /dev/null
 
-haiku_after="$(ls /system/packages/haiku-*.hpkg 2>/dev/null)"
+haiku_after="$(ls /system/packages/haiku-*.hpkg 2>/dev/null || :)"
 info "installed. Find R Chromium in Deskbar -> Applications, or run: rchromium <URL>"
 if [ "$haiku_before" != "$haiku_after" ]; then
 	warn "the haiku system package was replaced with one carrying the kernel and"
