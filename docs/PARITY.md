@@ -31,7 +31,8 @@ Checked 2026-12-14 against the port scripts of both trees.
 | User agent names Chromium on Haiku | yes (`port-shell-user-agent.py`) | yes | |
 | `--user-agent=` honoured | not needed | yes (`port-shell-ua-switch.py`) | 114 needs it because Slack refuses Chrome < 138; 154 is new enough. |
 | WebHID service for Haiku (x.com sign-in) | yes (`port-hid-haiku.py`) | yes (`port-hid-haiku.py`) | |
-| Extensions (Manifest V3, toolbar buttons) | yes | yes, without `chrome.cookies` | `port-extensions.py` in 114 explains the gap. |
+| Extensions (Manifest V3, toolbar buttons) | yes | yes | |
+| `chrome.cookies` for extensions | yes | ported, builds and links; not yet run on a device (5943233) | 114 has no cookie partition keys and one INSERTED change cause; follows Chrome 114's own cookies_api.cc. |
 | Renderers drop root | yes | yes (`port-sandbox.py`) | |
 | CJK, Arabic, colour emoji fonts | bundled | bundled | |
 | Interactive window resize reflows the page | yes (`HostResizeObserver`) | yes (0b99cc5, `ShellContentFillLayoutManager`) | Same bug, fixed independently. |
@@ -44,4 +45,5 @@ Checked 2026-12-14 against the port scripts of both trees.
 ## Open items
 
 - Rebuild and republish the x86_64 package so it carries `port-rlimit.py`.
-- `chrome.cookies` for extensions on 114.
+- Run `chrome.cookies` on the 114 build on a 32-bit machine, then say so in renkuos-rchromium-x86's READMEs (they still call it unsupported).
+- Release smoke test (`smoke/`) on x86_64: the script has an x86_64 path that has never run.
