@@ -18,7 +18,9 @@
 #include "ui/events/keycodes/dom/dom_code.h"
 #include "ui/events/keycodes/dom/dom_key.h"
 #include "ui/events/keycodes/keyboard_codes.h"
+#include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/range/range.h"
+#include "ui/ozone/platform/haiku/haiku_window.h"
 
 namespace ui {
 
@@ -152,7 +154,24 @@ ui::EventDispatchDetails InputMethodHaiku::DispatchKeyEvent(
   return dispatch_details;
 }
 
-void InputMethodHaiku::OnCaretBoundsChanged(const TextInputClient* client) {}
+void InputMethodHaiku::OnCaretBoundsChanged(const TextInputClient* client) {
+  if (!IsTextInputClientFocused(client)) {
+    return;
+  }
+  HaikuWindow* window = HaikuWindow::ForWidget(widget_);
+  if (window == nullptr) {
+    return;
+  }
+  // Where the composition starts, so a candidate list opens under the whole
+  // word; the caret when nothing is composed. Both in screen DIP.
+  gfx::Rect rect = client->GetCaretBounds();
+  gfx::Rect first;
+  if (client->HasCompositionText() &&
+      client->GetCompositionCharacterBounds(0, &first)) {
+    rect = first;
+  }
+  window->SetInputMethodRect(rect);
+}
 
 void InputMethodHaiku::CancelComposition(const TextInputClient* client) {
   if (IsTextInputClientFocused(client)) {

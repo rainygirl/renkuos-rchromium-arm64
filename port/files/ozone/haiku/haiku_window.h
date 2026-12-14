@@ -141,6 +141,11 @@ class HaikuWindow : public PlatformWindow {
   void OnInputMethodFromWindowThread(const HaikuImeEvent& event);
   // Tells the Haiku input method to drop the composition Chromium ended.
   void CancelInputMethod();
+  // Tells the shim where the composition (or the caret) is, `screen_dip` in
+  // screen coordinates in DIP, for the input method's location request.
+  void SetInputMethodRect(const gfx::Rect& screen_dip);
+  // The window of `widget`, or null. UI thread only.
+  static HaikuWindow* ForWidget(gfx::AcceleratedWidget widget);
 
   // R Chromium native toolbar. The first group runs on the UI thread
   // (posted by the bridge) and drives navigation through the registered

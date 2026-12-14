@@ -161,6 +161,17 @@ class NativeWindow {
   // (Chromium has kept the text). Appended after RemoveExtensionAction.
   virtual void CancelInputMethodWindow() = 0;
 
+  // Where the composition starts (or the caret, with none), in the content
+  // view's coordinates, pushed from Chromium's UI thread whenever it moves.
+  // The shim answers an input method's B_INPUT_METHOD_LOCATION_REQUEST with
+  // it, so a candidate window (koreanime's Hanja list) opens under the text
+  // instead of where the method guesses. Appended after
+  // CancelInputMethodWindow.
+  virtual void SetInputMethodRectWindow(float x,
+                                        float y,
+                                        float width,
+                                        float height) = 0;
+
  protected:
   ~NativeWindow() {}
 };

@@ -345,6 +345,22 @@ void HaikuWindow::CancelInputMethod() {
   }
 }
 
+void HaikuWindow::SetInputMethodRect(const gfx::Rect& screen_dip) {
+  if (!window_) {
+    return;
+  }
+  // bounds_ is the content view's frame on the screen, in pixels.
+  const gfx::Rect px = delegate_->ConvertRectToPixels(screen_dip);
+  window_->SetInputMethodRectWindow(px.x() - bounds_.x(), px.y() - bounds_.y(),
+                                    px.width(), px.height());
+}
+
+// static
+HaikuWindow* HaikuWindow::ForWidget(gfx::AcceleratedWidget widget) {
+  auto it = ToolbarWindowMap().find(widget);
+  return it == ToolbarWindowMap().end() ? nullptr : it->second;
+}
+
 void HaikuWindow::OnActivationChangedFromWindowThread(bool active) {
   delegate_->OnActivationChanged(active);
 }

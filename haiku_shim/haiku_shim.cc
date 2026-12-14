@@ -92,7 +92,9 @@ class ShimView : public BView {
                   // bottom-line window
                   B_INPUT_METHOD_AWARE),
         delegate_(delegate),
-        bitmap_(NULL) {
+        bitmap_(NULL),
+        ime_rect_valid_(false),
+        location_wanted_until_(0) {
     SetViewColor(B_TRANSPARENT_COLOR);
   }
 
@@ -179,6 +181,16 @@ class ShimView : public BView {
       if (opcode == B_INPUT_METHOD_STARTED) {
         message->FindMessenger("be:reply_to", &input_method_);
       }
+      if (opcode == B_INPUT_METHOD_LOCATION_REQUEST) {
+        // Answered here, on the window thread, from the last rectangle
+        // Chromium pushed. That one may predate the composition the request
+        // follows (the page has not drawn it yet), so the next push within
+        // half a second is sent as a second answer; the method moves its
+        // window to the latest one.
+        location_wanted_until_ = system_time() + 500000;
+        ReplyLocation();
+        return;
+      }
       const char* text = NULL;
       if (message->FindString("be:string", &text) != B_OK || text == NULL) {
         text = "";
@@ -197,6 +209,29 @@ class ShimView : public BView {
       return;
     }
     BView::MessageReceived(message);
+  }
+
+  // Window locked. `rect` is in this view's coordinates.
+  void SetInputMethodRect(BRect rect) {
+    ime_rect_ = rect;
+    ime_rect_valid_ = true;
+    if (system_time() < location_wanted_until_) {
+      ReplyLocation();
+    }
+  }
+
+  // Window locked. The answer BTextView gives: the screen position of the
+  // text's top left and the line height. BTextView adds one point per
+  // character; Chromium only says where the first one is, so there is one.
+  void ReplyLocation() {
+    if (!ime_rect_valid_ || !input_method_.IsValid()) {
+      return;
+    }
+    BMessage reply(B_INPUT_METHOD_EVENT);
+    reply.AddInt32("be:opcode", B_INPUT_METHOD_LOCATION_REQUEST);
+    reply.AddPoint("be:location_reply", ConvertToScreen(ime_rect_.LeftTop()));
+    reply.AddFloat("be:height_reply", ime_rect_.Height());
+    input_method_.SendMessage(&reply);
   }
 
   // Window locked. Asks the method to forget its composition, as BTextView
@@ -228,6 +263,10 @@ class ShimView : public BView {
   BBitmap* bitmap_;
   // The input method's own messenger, from B_INPUT_METHOD_STARTED.
   BMessenger input_method_;
+  // See SetInputMethodRect() and ReplyLocation().
+  BRect ime_rect_;
+  bool ime_rect_valid_;
+  bigtime_t location_wanted_until_;
 };
 
 // ------------------------------------------------------------- native toolbar
@@ -1446,6 +1485,14 @@ class ShimWindow : public BWindow, public NativeWindow {
       return;
     }
     view_->CancelInputMethod();
+    UnlockLooper();
+  }
+
+  void SetInputMethodRectWindow(float x, float y, float width, float height) {
+    if (view_ == NULL || !LockLooper()) {
+      return;
+    }
+    view_->SetInputMethodRect(BRect(x, y, x + width, y + height));
     UnlockLooper();
   }
 
