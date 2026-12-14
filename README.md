@@ -150,6 +150,8 @@ page from writing your files, but it is not a full sandbox.
 
 ## Contributors
 
+To build from source, see [BUILDING.md](BUILDING.md).
+
 - [idumych](https://github.com/idumych) -- extensions, the renderer sandbox,
   multi-process, Arabic and colour emoji fonts, the x86_64 Linux host build
 

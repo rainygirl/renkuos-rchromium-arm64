@@ -145,6 +145,8 @@ action이 있는 확장은 툴바에 버튼이 생기고, 배지와 팝업도 �
 
 ## 기여자
 
+소스에서 빌드하는 방법은 [BUILDING.ko.md](BUILDING.ko.md)를 참고하십시오.
+
 - [idumych](https://github.com/idumych) -- 확장 기능, 렌더러 샌드박스, 멀티프로세스,
   아랍어·컬러 이모지 폰트, x86_64 Linux 호스트 빌드
 
