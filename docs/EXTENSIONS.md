@@ -100,7 +100,7 @@ again. Getting there took:
 Two differences from that build matter:
 
 - **Processes.** The launchers no longer pass `--single-process` (see
-  AGENTS.md, "Multi-process again"), so extensions get their own renderer
+  docs/history/2026-10-multiprocess-sandbox-pr1.md, "Multi-process again"), so extensions get their own renderer
   processes, as they did there. Run with `--single-process`, content puts
   every frame into its one in-process renderer: `IsSuitableHost()` always
   says yes, and the process limit is always reached. Extension pages and the

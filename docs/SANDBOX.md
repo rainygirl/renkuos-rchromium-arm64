@@ -7,7 +7,7 @@
 - **Stage 1, renderers drop root** (done, not yet built):
   `RendererMainPlatformDelegate::EnableSandbox()` moves each renderer from
   uid 0 to uid/gid 65534 before it touches web content. Measured on
-  R1/beta6 (AGENTS.md, "Renderers drop root"), that stops it writing the
+  R1/beta6 (docs/history/2026-10-multiprocess-sandbox-pr1.md, "Renderers drop root"), that stops it writing the
   user's files, signalling or killing other teams, reading or cloning their
   areas, and regaining root. It does **not** stop it reading world-readable
   files, opening sockets, or writing to other teams' ports. Port writes

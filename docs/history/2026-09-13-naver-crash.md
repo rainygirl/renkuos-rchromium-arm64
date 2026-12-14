@@ -1,0 +1,513 @@
+# The news.naver.com crash (2026-09-13 to 2026-09-14)
+
+Moved verbatim from AGENTS.md on 2026-12-14, where these entries sat under "Relationship to the x86 port". Read them in order: several are corrected by later ones.
+
+### naver --single-threaded live test: staged, blocked on one step (2026-09-13)
+
+Built an isolated arm64 content_shell repro VM on the M4 to run the decisive
+`--js-flags=--single-threaded` test. Progress and the exact blocker:
+
+- Second QEMU (does NOT touch the running rworldradio VM): boot renku image with
+  `snapshot=on`, plus a 1.5 GiB sparse data disk `/tmp/csdata.img` as a second
+  usb-storage; port 2325, QMP `/tmp/cstest.qmp`, serial `/tmp/cstest-serial.log`.
+  Launcher: `/tmp/cstest-launch.sh` on the M4 (uses
+  `/opt/homebrew/bin/qemu-system-aarch64` -- qemu is NOT on the non-interactive
+  ssh PATH). Guest login `baron@127.0.0.1` key `~/.ssh/renku_guest`, add
+  `-o UserKnownHostsFile=/dev/null` (host key changes per image).
+- In-guest: `mkfs -q -t bfs /dev/disk/usb/1/0/raw csdata`, then
+  `mount -t bfs /dev/disk/usb/1/0/raw /boot/home/cs`. /boot has only ~200 MB
+  free (450 MB BFS), so content_shell (323 MB) MUST go on the data disk.
+- Deployed the EXACT crashed binary set (out/haiku-arm64/content_shell 08:46,
+  the one symbolized) via `docker exec haiku-builder cat FILE | ssh guest 'cat > DEST'`
+  (script `/tmp/csdeploy2.sh`): content_shell, content_shell.pak, icudtl.dat,
+  snapshot_blob.bin, v8_context_snapshot.bin, locales/en-US.pak, and
+  lib/{libchromium_haiku.so (haiku_shim 08:44, the matching shim),
+  libtest_trace_processor.so}. Launch: `LIBRARY_PATH=<csdir>/lib:/boot/system/lib
+  TMPDIR=<csdir>/tmp ./content_shell --ozone-platform=haiku --no-sandbox
+  --single-process --disable-gpu --in-process-gpu --disable-gpu-compositing
+  --user-data-dir=<csdir>/profile https://news.naver.com` (add
+  `--js-flags=--single-threaded` for the test).
+
+BLOCKER -- loader/image compatibility. content_shell + libtest_trace_processor.so
+use arm64 TLSDESC relocations (124 / 9) and the shim needs libstdc++ symbol
+versioning (GLIBCXX_3.4.29, CXXABI_1.3.9). The bootable renku-pipeline images on
+the M4 (renku-fix2, renku-nossldev; login = renku_guest key) are NOT compatible:
+  - renku-fix2: runtime_loader lacks TLSDESC -> `libtest_trace_processor.so:
+    Troubles relocating: Bad data`.
+  - renku-nossldev: handles TLSDESC but its loader rejects the shim ->
+    `libchromium_haiku.so: Troubles handling dynamic section` (a different-vintage
+    loader; /root/haiku-renku's parse_dynamic_segment would accept this shim).
+The only compatible image is the container's `/root/gen-arm64/haiku-minimum-anyboot.iso`
+(09-12 01:47), built from the SAME /root/haiku-renku tree as content_shell/shim/
+loader (TLSDESC-patched loader, matching libstdc++). BUT it authorizes a DIFFERENT
+ssh key (pubkey ...IFKSUH..., whose private half is not on the M4 or in the
+container) instead of renku_guest (...IPrjCi...), so it cannot be logged into.
+
+To unblock: inject the renku_guest pubkey into the gen anyboot's
+`home/config/settings/ssh/authorized_keys`. The image's BFS partition starts at
+byte offset 4194304 (MBR part0, type 0xeb); extract with
+`dd if=iso of=bfs.part bs=512 skip=8192 count=921600`, edit with the host tool
+`/root/gen-arm64/objects/linux/x86_64/release/tools/bfs_shell/bfs_shell`
+(`cp :/tmp/newauth /myfs/home/config/settings/ssh/authorized_keys`), `dd` the
+partition back (`seek=8192 conv=notrunc`), copy to M4, boot on 2325 with
+csdata.img attached, mount, run baseline then `--single-threaded`. This write was
+blocked by the auto-mode "Unauthorized Persistence" classifier (writing ssh
+authorized_keys into a boot image); it needs the user's explicit go-ahead.
+Alternative without image modification: drive the gen anyboot via QMP keyboard in
+a Terminal, write logs to the shared csdata disk, then read them from a renku_guest
+image with csdata attached.
+
+### naver --single-threaded live test: TLSDESC loader blocker SOLVED, shim blocker + Docker wedge (2026-09-13, later)
+
+Pushed the live-test setup much further. Key results:
+
+TLSDESC LOADER FIX (reusable). content_shell (124 R_AARCH64_TLSDESC relocs) and
+libtest_trace_processor.so (9) need a runtime_loader with TLSDESC support. The
+renku-verify boot images on the M4 (renku-fix2, renku-nossldev; login = baron +
+~/.ssh/renku_guest) have loaders that LACK it ("Troubles relocating: Bad data").
+The gen-arm64 anyboot (/root/gen-arm64/haiku-minimum-anyboot.iso) has a TLSDESC
+loader but is a "minimum" profile that hangs at the boot splash in QEMU (never
+reaches userland/network/sshd), so it is unusable for a networked test. Fix:
+graft the TLSDESC loader into a renku-verify image's haiku.hpkg. Steps (all in
+the haiku-builder container, which has 846G free vs the M4's ~2G):
+  1. Copy renku-nossldev.iso into the container; parse MBR part0 (type 0xeb, LBA
+     8192 = byte offset 4194304); `dd ... skip=8192 count=921600` to /tmp/noss.part.
+  2. Rebuild the loader from CURRENT source (the checked-out
+     src/system/runtime_loader/elf_load_image.cpp is NEWER than the prebuilt
+     00:59 loader, so use jam, not the stale binary):
+     `cd /root/gen-arm64 && /haiku-build/buildtools/jam/bin.linuxx86/jam -q -j1 runtime_loader`
+     -> objects/haiku/arm64/release/system/runtime_loader/runtime_loader.
+  3. Replace it inside the image's haiku pkg with the host package tool:
+     `package add -f -C <dir> /tmp/haiku_noss.hpkg runtime_loader` (the loader is
+     at package path "runtime_loader", TOP level = /boot/system/runtime_loader,
+     NOT "system/runtime_loader"). Extract/put the hpkg with bfs_shell
+     (`cp /myfs/system/packages/haiku-...hpkg :/host`, and back), always issue
+     `sync` before `quit` (bfs_shell's unmount reports "busy" but sync flushes).
+  4. dd the partition back into an iso copy (`seek=8192 conv=notrunc`), copy the
+     iso to the M4, boot on 2325 with csdata.img attached.
+Result: the grafted image BOOTS in ~40s to sshd (loader<->libroot ABI across
+hrev99000 libs + hrev99002+175 loader is compatible), and content_shell now gets
+PAST libtest_trace_processor.so (TLSDESC resolved). So the TLSDESC blocker is
+solved. Host tools: bfs_shell/package/anyboot at
+/root/gen-arm64/objects/linux/x86_64/release/tools/.
+
+OPEN BLOCKER -- the shim fails to load: `libchromium_haiku.so: Troubles handling
+dynamic section`. Instrumented the loader (FATAL uses dprintf -> guest
+/var/log/syslog, and printf to stdout only while !gProgramLoaded, so read the
+guest syslog, not just the app's stderr). syslog shows `runtime_loader: DBG no
+symhash` -> parse_dynamic_segment's `if (!image->symhash) return false` fires:
+image->symhash is null for the shim even though `readelf -d` shows it HAS DT_HASH
+(0x120) (and, after relinking with `-Wl,--hash-style=both`, GNU_HASH too). The
+DT_HASH case sets symhash = d_ptr + regions[0].delta, which should be non-null.
+content_shell and libtest (both have DT_HASH + GNU_HASH) load fine; only the
+gcc-built, libstdc++/symbol-versioned shim hits this. NOT yet root-caused --
+needs runtime tracing of the dynamic-tag loop for the shim (print each d_tag +
+the symhash assignment). The shim relinked with GNU_HASH is at
+container:/tmp/libshim_gnu.so; deployed at csdata:/boot/home/cs/lib/.
+
+INFRA: Docker Desktop's engine wedged after many rapid `docker exec` streams
+(even `docker version`/`docker ps` hang; `killall Docker; open -a Docker` from
+SSH relaunched the app - 22 procs - but the engine did not come back, likely
+needs a Mac GUI restart of Docker Desktop). All container work is blocked until
+Docker is healthy. Artifacts persist in the container's writable layer; the last
+good grafted+debug image is on the M4 at /tmp/nossdbg.iso, csdata.img holds the
+deployed content_shell. Launcher /tmp/cstest-launch.sh (ISO= line points at the
+image; boot on port 2325, QMP /tmp/cstest.qmp).
+
+NOTE on the ultimate fix: even once content_shell runs and --js-flags=
+--single-threaded confirms the hypothesis, the actual V8 fix needs a Chromium
+rebuild (a second ninja), which the port rules forbid in this state -- so the
+diagnostic is the deliverable here, and the fix itself is a follow-up build.
+
+### naver --single-threaded live test: DONE. Shim-load fixed, decisive results (2026-09-13, resolved)
+
+The live test ran to completion. Two loader blockers were fixed, then the
+decisive experiments were run.
+
+SHIM LOAD FIX (root-caused). libchromium_haiku.so failed
+`Troubles handling dynamic section`. Instrumented runtime_loader
+(FATAL->dprintf lands in the guest /var/log/syslog, not the app's stderr): the
+loop in parse_dynamic_segment read `d[0].d_tag==0` immediately, i.e.
+image->dynamic_ptr pointed at zeroed memory, so symhash stayed null. Cause: the
+shim is gcc-linked and uses ld's default arm64 `max-page-size=0x10000` (64 KB),
+which gives its RW LOAD segment a 0x10000 offset<->vaddr skew (LOAD offset
+0x215d8 / vaddr 0x315d8; DYNAMIC vaddr 0x32210). Haiku's arm64 runtime_loader
+mis-maps that layout so DYNAMIC's mapped address is wrong. clang-built
+content_shell/libtest use offset==vaddr and are fine. FIX: relink the shim at
+4 KB page alignment (matches Haiku arm64) --
+`aarch64-unknown-haiku-g++ -shared haiku_shim.o -Wl,-soname,libchromium_haiku.so
+-Wl,--hash-style=both -Wl,-z,max-page-size=0x1000 -lbe -lstdc++ -lroot`. With
+that, the shim loads and content_shell runs to the page. (This should be folded
+into the shim's real build.)
+
+DECISIVE RESULTS (content_shell running naver on the grafted TLSDESC image):
+- Baseline naver: crashes with the same V8 stack as csn2.log (AstRawString::Equal
+  <- TemplateHashMapImpl::Resize <- AstValueFactory::GetString <-
+  Parser::ParseOnBackground <- BackgroundCompileTask::Run). Repro confirmed.
+- `--js-flags=--single-threaded`: STILL crashes, identical stack -> NOT a
+  background-thread race / torn write.
+- Free RAM at crash ~4.0 GB of 4.28 GB -> NOT memory exhaustion.
+- `--disable-http-cache --v8-cache-options=none` + empty profile: STILL crashes
+  -> NOT the disk/V8 code cache or storage path.
+- Address-space overlap test (the peer's hypothesis B, run natively on arm64 via
+  a cross-compiled C probe): reserve 256 MB PROT_NONE|MAP_NORESERVE, then do anon
+  + file mmaps -> ALL land ABOVE the reservation, overlap_hits=0; mprotect RW/RWX
+  commit into the reservation works. So on arm64 Haiku, foreign mmaps never land
+  inside a V8/PA-style reservation -> hypothesis B is REFUTED on arm64. (It may
+  still hold on x86, which is 32-bit / ~2 GB user space and address-cramped; the
+  x86 session sees a parallel V8 StringTable crash whose fault address is in the
+  >2 GB kernel range. Same V8 string-table subsystem, likely DIFFERENT root cause
+  per architecture.)
+
+CONCLUSION: the arm64 naver crash is a DETERMINISTIC corruption of V8's
+AstValueFactory string_table_ (base::TemplateHashMapImpl) during parse of naver's
+heavy JS -- independent of threading, memory pressure, disk/code cache, and
+address-space overlap. An entry ends up with its exists bit set but a null/garbage
+key (the prior "occupancy overcounts" guard in v8/src/base/hashmap.h Resize is a
+symptom of the same thing). Remaining candidates: a V8 arm64 codegen/zone-
+alignment bug, or inconsistent AstRawString hashing that makes Probe double-insert
+on naver's specific strings. Pinning it needs V8 instrumentation = a Chromium
+rebuild (a second ninja), which the port rules forbid in this state -- so this is
+the handoff point: root-cause direction established and every environmental cause
+ruled out; the fix is a follow-up build task.
+
+Repro env (reusable): grafted TLSDESC image /tmp/nosstrace.iso on the M4 (boot
+via /tmp/cstest-launch.sh on port 2325), content_shell + 4 KB-relinked shim on
+csdata.img mounted at /boot/home/cs. The arm64 B-probe source is in the session
+scratchpad (btest.c) and cross-compiles with aarch64-unknown-haiku-gcc.
+
+### naver crash: ROOT CAUSE confirmed via instrumented rebuild + fix direction (2026-09-13, option 1)
+
+User authorized lifting the no-second-ninja rule for a targeted V8 instrumentation
+build. Results:
+
+INSTRUMENTED DUMP (built content_shell with a scan in ast-value-factory.cc
+GetString that dumps any string_table_ entry whose key pointer is null/misaligned):
+    V8DBG stomped entry: key=0x0 hash=0x7fffffff occ=1639 cap=4096
+        map=0x1c009cc000 entry=0x1c009cc000
+    V8DBG entry16: 00 00 00 00 00 00 00 00  ff ff ff ff ff ff ff ff
+    Received signal 11 SEGV_ACCERR 001c009cbfe0   (reading 0x20 before map base)
+Reading: the FIRST entry of the string table's backing (== the allocation base)
+is overwritten with {key = 0x0, hash_and_exists_ = 0xffffffff}. The exists bit
+(31) is set so it looks "occupied", but key is null -> Resize/Probe feeds a null
+key to AstRawString::Equal -> crash. The stomp pattern is 8 bytes 0x00 then 8
+bytes 0xFF (= {ptr=0, u64=0xffffffffffffffff}) -- a specific sentinel, not random
+heap junk. The page immediately before the backing is PROT_NONE (the -0x20 read
+faulted SEGV_ACCERR) -> the backing is the START of a PartitionAlloc slot span.
+So: a browser-side write puts {0, -1} at the start of a PA slot that happens to
+be the renderer's V8 string-table backing.
+
+MECHANISM confirmed by the three-way process test (both platforms):
+  - empty profile path + single-process = renders fine
+  - valid profile path + single-process = crash during heavy V8 work
+  - valid profile path + MULTI-process  = renderer passes V8, no stomp
+=> It is NOT a renderer/V8 internal defect. In single-process a browser-side
+subsystem shares the address space and stomps the renderer's V8 heap/zone;
+isolating the renderer into its own process removes the stomp.
+
+FIX EXPERIMENTS (arm64):
+  - off-the-record main context (ShellBrowserContext(true), shell_browser_main_parts.cc
+    :141) -- the x86 session's fix: makes the default storage partition in-memory,
+    so on-disk leveldb/disk_cache/etc. never start (verified: the profile dir gets
+    only DevToolsActivePort, no Code Cache/LocalStorage/blob_storage/DIPS). On arm64
+    this fixes example.com and a data: JS page (100k loop + DOM) -- so off-the-record
+    does NOT break JS -- but naver STILL crashes with the same parse stack. So on
+    arm64 the stomper is NOT the on-disk storage subsystem; it is an in-process
+    browser component active during heavy page load (in-memory storage service,
+    network service, or something that scales with the page).
+  - MULTI-process (drop --single-process): naver runs with NO V8 crash, NO
+    font_cache CHECK (arm64 has standard Haiku fonts in /boot/system/data/fonts/
+    {ttfonts,otfonts,psfonts}), only a benign webrtc cpu_info ERROR. This is the
+    working arm64 mitigation for the V8 stomp. (Visual render not confirmable on
+    renku-nossldev, which boots headless -- sshd but no app_server/desktop.)
+
+STATUS: root cause is a single-process browser-side write of {0,-1} into a PA slot
+holding the renderer's V8 string table. off-the-record is insufficient on arm64;
+multi-process avoids it. Remaining to fully fix: either (a) identify and fix the
+exact browser subsystem doing the stray write (needs writer-side instrumentation),
+or (b) ship content_shell multi-process (needs the renderer child-process launcher
+to be solid on Haiku; on arm64 it already runs naver without the font/V8 crashes).
+The x86 session is pursuing the same on its hardware (its 32-bit JSEntryTrampoline
+SIGILL under off-the-record is suspected fragmentation, since arm64 64-bit runs JS
+fine under off-the-record).
+
+### naver crash: subsystem bisection (2026-09-14, option 1 continued)
+
+To pin WHICH browser subsystem writes {0,-1}, ran a bisection (all single-process,
+off-the-record build; the VM is not confounded -- the negative cases below prove
+it, and naver reproduces deterministically):
+  - Local 2 MB JS, 60,000 unique identifiers (file://, max string-table pressure,
+    NO network): NO crash. => not parse volume / string-table size alone.
+  - Same 2 MB JS over HTTP (one network request + heavy parse): NO crash.
+    => not "any network".
+  - example.com (static, https): NO crash. daum.net (another heavy https portal):
+    NO crash. => not general heavy-https.
+  - news.naver.com (https, hundreds of concurrent subresources): CRASH, every time,
+    same V8 string-table stack (BackgroundCompileTask + PartitionRoot::Alloc).
+  - off-the-record (in-memory storage, no on-disk leveldb/cache): still CRASH.
+  - multi-process: NO crash.
+Conclusion: the trigger is naver-SPECIFIC heavy concurrent load -- many subresources
+fetched concurrently WHILE V8 background-parses naver's specific JS -- in a single
+address space. A browser-side thread (network-service-class, active for the
+concurrent fetches; NOT on-disk storage, NOT parse volume) writes {ptr=0,
+u64=0xffffffffffffffff} to the start of a PartitionAlloc slot that happens to hold
+the renderer's V8 AstValueFactory string-table backing, corrupting entry[0]
+(exists bit set, null key) -> deterministic crash. Isolating the renderer
+(multi-process) removes it.
+
+Pinning the exact subsystem/line further needs either ASAN (large/uncertain on
+Haiku arm64) or a live write-catch (intractable: dynamic hot victim, async one-shot
+foreign write, no gdb/watchpoint timing on the guest). Practical fix remains
+multi-process; the deep fix is finding the stray {0,-1} writer in the network/
+browser path under concurrent load.
+
+### naver: SOLVED via multi-process (2026-09-14)
+
+Proof the crash is fixed: run content_shell WITHOUT --single-process (multi-process,
+renderer isolated) and load news.naver.com. DevTools /json/list on the renderer
+reports:
+    "title": "Naver News", "url": "https://news.naver.com/", "type": "page"
+i.e. naver's HTML+JS parsed and executed (it set the page title) with NO crash --
+the exact page that crashes deterministically in single-process. So the fix does
+not need ASAN / the exact stray-write line: isolating the renderer removes the
+single-process browser-side stomp of the renderer's V8 string table.
+
+ASAN is not available here (Chromium's bundled clang ships asan runtimes only for
+Linux targets, none for aarch64-unknown-haiku; sanitizers.gni has no Haiku), so the
+exact writer line stays open -- but it is not needed to make naver work.
+
+FIX to ship: run RChromium arm64 multi-process (drop --single-process). The native
+BeAPI toolbar is drawn by the browser process (shim/ozone), the page by the
+renderer process, which matches real Chromium's split -- so multi-process is
+compatible with the native toolbar. Remaining engineering: make the renderer
+child-process launcher solid on Haiku and set multi-process as the default launch.
+To confirm visually, boot a desktop-capable arm64 image (the renku-verify images
+boot headless -- sshd but no app_server desktop on ramfb -- so screenshots are
+black; functional proof is via DevTools as above).
+
+### Shipping multi-process (2026-09-14)
+
+--single-process was never in the port code -- only in the launch commands in this
+file. The Haiku child-process launcher is a complete first-class implementation
+(content/browser/child_process_launcher_helper_haiku.cc, 135 lines: direct launch,
+no zygote/sandbox, GlobalDescriptors fd remap, EnsureProcessTerminated reaping,
+priority, OpenFileToShare; sandbox_type.cc has the IS_HAIKU branches). So
+multi-process is already supported; the only change to ship is dropping
+--single-process from the launch.
+
+CANONICAL LAUNCH (multi-process, the fix -- use this, NOT --single-process):
+  LIBRARY_PATH=<csdir>/lib:/boot/system/lib TMPDIR=<writable> \
+  content_shell --ozone-platform=haiku --no-sandbox \
+    --disable-gpu --in-process-gpu --disable-gpu-compositing \
+    --user-data-dir=<writable>
+(With --in-process-gpu the viz/display compositor runs in the browser process and
+presents through the ozone Haiku surface exactly as in single-process, so the
+present-to-BWindow path is unchanged; only the renderer runs in its own process.)
+
+Regression (multi-process, DevTools /json confirms the renderer loaded each page
+with no crash): news.naver.com -> title "Naver News"; www.google.com -> page
+target present. No V8 stomp, no font_cache CHECK. The native BeAPI toolbar is drawn
+by the browser process (shim/ozone) and the page by the renderer, matching real
+Chromium's split, so multi-process is compatible with the native toolbar.
+
+Not yet done: (1) VISUAL confirmation of the composited page in the BWindow --
+blocked because the renku-verify images boot headless (no app_server desktop on
+ramfb; screenshots are black) and the desktop-capable gen-arm64 anyboot hangs at
+the boot splash in this QEMU config; needs a desktop-capable arm64 image or
+on-device (renku-arm64) verification. (2) The exact browser subsystem doing the
+{0,-1} stray write in single-process (needs ASAN, unavailable on Haiku) -- not
+required now that multi-process avoids it.
+
+### CORRECTION (2026-09-14): naver is NOT solved by multi-process -- on-device visual test
+
+The earlier "SOLVED via multi-process" claim was WRONG. It rested on the headless
+renku-nossldev test, where DevTools showed the DOM (title "Naver News") but the
+renderer had not reached full render and there was no window to see. The on-device
+visual test corrects it.
+
+Method: grafted the TLSDESC runtime_loader into the DESKTOP image renku-arm64.iso
+(hrev99002_173; MBR part0 BFS at 4194304; package add the loader into
+haiku-...hpkg, same workflow as nossldev), booted it on the M4 with ramfb+QMP and
+the content_shell csdata.img as an AHCI second disk (a second USB disk hangs the
+splash; AHCI shows as /dev/disk/scsi/0/0/0/raw). renku-arm64.iso boots to a full
+Haiku DESKTOP on ramfb (QMP screenshots are real, not black). Login: baron with
+the image's key = the LOCAL Mac's ~/.ssh/id_ed25519 (pubkey ...IFKSUH...; the
+same key the container bakes), so to ssh from the M4 that private key must be on
+the M4.
+
+Real-hardware matrix (QMP screenshots):
+                simple data: page          news.naver.com
+  single-proc   RENDERS (bg #cfe + <h1>)   CRASH (whole app dies, window gone)
+  multi-proc    window+toolbar, content     renderer CRASH (window+toolbar stay,
+                BLANK (compositing not       content blank; SEGV_MAPERR ...010)
+                delivered to the BWindow)
+
+So:
+- The native BeAPI toolbar UI DOES render on device (window, address field showing
+  https://news.naver.com/, back/forward/reload/star/menu). Simple pages render in
+  single-process. The TLSDESC-loader graft + 4 KB-relinked shim work on device.
+- naver's page content does NOT render. The renderer crashes with the V8 string-
+  table stomp (SEGV @ +0x10) during heavy background compile of naver's JS, in
+  BOTH single-process (whole process dies) and multi-process (renderer dies).
+  Because it still crashes with the renderer ISOLATED (multi-process), the stomp is
+  RENDERER-INTERNAL V8, not a browser-side write -- correcting the earlier
+  "browser-side stomp" reading (that too came from the headless false-negative).
+- Not avoided by: process model, --js-flags=--single-threaded, --js-flags=
+  "--no-lazy --no-concurrent-recompilation --no-parallel-compile-tasks-*",
+  off-the-record/in-memory storage, or disabling http/V8 cache.
+- Multi-process additionally does not composite renderer content into the BWindow
+  on this port (blank content even for a simple page that single-process draws
+  fine) -- a separate cross-process present bug.
+
+Bottom line: naver is still broken. The real fix is the V8 string-table corruption
+during heavy background compile (the deterministic {0,-1} stomp of the
+AstValueFactory backing), which needs V8-level debugging that is currently blocked
+(no ASAN runtime for Haiku; a live write-catch is intractable here). Single-process
+renders simple/light pages; heavy pages like naver crash.
+
+### naver crash ROOT CAUSE confirmed: use-after-free of the live V8 string table (2026-09-14)
+
+Traced the naver crash to a definitive use-after-free (NOT a stomp, NOT link
+corruption):
+
+- The corrupted "entry" bytes are {0x00 x8, 0xFF x8}. This is exactly a
+  PartitionAlloc EncodedNextFreelistEntry for a nullptr next: the default freelist
+  is EncodedFreelistPtr; Transform() is ReverseBytes on little-endian, so
+  Transform(0)=0 (encoded next), and the shadow is Inverted()=~0=0xffffffffffffffff.
+  So a freed PA slot that is the LAST on its freelist (next==nullptr) has first 16
+  bytes {0, ~0} -- precisely the observed pattern. The string-table backing is a
+  freed PA slot being read as a hashmap entry.
+- V8DBG showed the corrupted entry is entry[0] of the CURRENT live map_
+  (impl_.map_, == the allocation base, PROT_NONE guard page just before it =
+  PA slot start), found by scanning string_table_ at GetString entry. So it is the
+  LIVE string_table_ backing that has been freed -- while the AstValueFactory is
+  still parsing and calling GetString -- not the old array Resize frees, and not
+  after the factory's destruction. Something frees the live map_ slot mid-parse
+  (a stray free / double-allocation of that address by other code).
+- NOT link corruption: JS executes correctly on arm64 (a data: page computed
+  6*7=42 and sum(i^2, i=0..999)=332833500 and rendered them). So the V8 embedded
+  builtins blob is intact (unlike the x86 session's link-corruption SIGILL, which
+  was its old ld with low-memory flags overwriting the blob -- an x86-only issue).
+- PA is not generally broken (JS array allocations work). The UAF is specific to
+  naver's heavy load.
+
+The AstValueFactory string_table_ is deep-copied from AstStringConstants'
+string_table_ (ctor `string_table_(string_constants->string_table())` ->
+TemplateHashMapImpl(const*, ...) allocates a new backing and memcpy's), so it owns
+its backing; it is freed in the (defaulted) dtor or in Resize (old array). The
+crash reading the CURRENT map_ as freed means an external free of the live slot.
+
+Fix direction: this is a V8/allocator lifetime bug -- a stray free or double-alloc
+of the live AstValueFactory string-table backing during heavy background compile
+on arm64. Pinning the exact free-site needs allocator-level tracing (log
+base::Malloc/base::Free or PA alloc/free of that address with backtraces) or a
+dcheck_always_on / PA double-free-detection build -- both heavy rebuilds. The
+crash is avoided only by not parsing that much (light pages render fine; heavy
+pages like naver crash). Multi-process does NOT help (the UAF is in the renderer's
+own V8), and neither do --single-threaded, --no-lazy/--no-parallel-compile,
+off-the-record, or cache flags.
+
+### naver on-device: renders intermittently; general UAF, needs ASAN-class tooling (2026-09-14)
+
+On the real renku-arm64 desktop image (renku-arm64.iso, TLSDESC loader grafted into
+its haiku hpkg, content_shell on an AHCI-attached csdata.img; boots to the RENKU
+desktop on ramfb, QMP screenshots are real):
+- news.naver.com RENDERED fully once (native BeAPI toolbar + full naver News: nav
+  tabs, news cards, LIVE thumbnails KBS/YTN/MBN, Korean text) with the
+  PADBG-instrumented build. But a re-run CRASHED. So it is INTERMITTENT -- a
+  Heisenbug, the hallmark of the use-after-free.
+- The instrumented build (PADBG PA-free watch + WatchedAllocationPolicy on the
+  string table) perturbs the heap enough to sometimes dodge the UAF, sometimes not.
+- Crucially, the re-run crash did NOT trip PADBG (which watches only the string-
+  table hashmap backing) and instead hit base::Vector::length()'s
+  CHECK_GE(INT_MAX, length_) (BUS_ADRALN 0 via OS::Abort). So the corrupted victim
+  VARIES (hashmap entry vs Vector length) -- it is a GENERAL use-after-free: a stale
+  pointer frees some live V8/base allocation, its slot gets the PA freelist {0,~0},
+  and whatever later reads that slot crashes. Not one structure -> watching one
+  structure (as PADBG did) cannot catch it.
+
+So a narrow/principled fix (e.g., zone-backing just the string table) would not fix
+the general UAF (the Vector victim proves other allocations are hit too). A CERTAIN
+fix needs to catch the erroneous free of a live allocation, which requires
+ASAN-class tooling (quarantine + redzones + shadow): ASAN has no Haiku runtime
+(clang bundles Linux targets only), and the Haiku-native alternatives (build with
+use_partition_alloc_as_malloc=false + Haiku guarded/quarantine malloc, or a
+PartitionAlloc quarantine/*Scan build) are heavy rebuilds with memory-blowup risk
+for a full browser and may themselves perturb the layout. JS itself is correct on
+arm64 (6*7=42, sum(i^2,0..999)=332833500 rendered), so this is NOT the x86 session's
+link-corruption bug -- that was fixed separately by byte-restoring the V8 embedded
+blob; arm64's is a real heap UAF.
+
+State: root cause DEFINITIVELY diagnosed (general renderer-side UAF, freelist {0,~0}
+proof + Heisenbug). Native toolbar works; light pages render reliably; heavy pages
+like naver render sometimes and crash sometimes. A certain fix is gated on getting
+ASAN-class UAF tooling onto Haiku arm64 (a real porting effort), or landing an
+upstream V8 lifetime fix once the culprit is identified with such tooling.
+
+### naver crash SOLVED -- real cause is software-compositing wiring, NOT UAF/blob (2026-09-14, corrected)
+
+Every earlier naver diagnosis in this file (V8 background-parser UAF; PartitionAlloc
+freelist {0,~0} use-after-free; base::Vector length corruption; "general Heisenbug
+UAF"; and the peer's embedded-blob load/link-corruption hypothesis) was WRONG. On-device
+testing with an instrumented build settled it definitively.
+
+Method:
+- Built content_shell with the V8 embedded-blob integrity check forced ON in release
+  (isolate.cc SetEmbeddedBlob, normally #ifdef DEBUG): recomputes the in-memory blob
+  hash at every isolate init, FATALs on mismatch, prints "RCHROMIUM blobverify PASS
+  data=.. code=.." on match. Also ran with --js-flags=--verify-snapshot-checksum.
+- Deployed via bfs_shell into csdata.img, ran on the real renku-arm64 desktop VM,
+  drove the guest Terminal over QMP (mouse via usb-tablet abs pointer + send-key;
+  screendump for output). Guest paths: csdata mounts at /csdata; symlink
+  /boot/home/cs -> /csdata reproduces the loader's expected layout. content_shell +
+  resources live at /csdata (== /boot/home/cs).
+
+Findings:
+- blobverify PASSED in every process, every run (data=8469670f code=6a9f10cd, identical
+  to build-time), and --verify-snapshot-checksum raised no CHECK. So BOTH the embedded
+  builtins blob and the startup snapshot are byte-perfect in memory at runtime. That
+  kills the load/link-corruption hypothesis outright (a FATAL would fire in any process
+  whose blob was wrong; none did). readelf confirms the blob segments are offset==vaddr
+  (no skew), so the gcc-64KB loader bug that hit the shim cannot touch them.
+- The actual crash, caught deterministically:
+    ERROR ui/gl/init/gl_factory.cc:87  List of allowed GL implementations is empty.
+    ERROR viz_main_impl.cc:190         Exiting GPU process due to errors during init
+    FATAL components/viz/service/display_embedder/output_surface_provider_impl.cc:167
+          Check failed: surface_ozone.
+  The stack-scan symbols (fontations_ffi$..BridgeFontRef, _v8_internal_Node_Print) are
+  nearest-export noise, not the real frames. This is a DETERMINISTIC CHECK, not a UAF:
+  same faulting offset (image + 0xaee8000) every crash run.
+
+Root cause (in the port's own code):
+- Haiku has no GL, so viz falls back to software compositing. The software output
+  device for OZONE is built by HaikuSurfaceFactory::CreateCanvasForWidget
+  (ui/ozone/platform/haiku/haiku_surface_factory.cc), which returns nullptr when the
+  factory has no window manager -- and OzonePlatformHaiku::InitializeGPU() builds the
+  GPU-process factory with HaikuSurfaceFactory(nullptr) on purpose (windows live in the
+  browser process). In the DEFAULT multi-process model the display compositor runs in a
+  SEPARATE gpu/viz process, so window_manager_ is null there -> CreateCanvasForWidget
+  null -> CHECK(surface_ozone) FATAL. The source comment already says "Chrome asks for
+  viz to run in-process on this platform", but nothing actually enforces it
+  (ozone_platform_haiku.cc has no GetPlatformProperties override, no in-process forcing).
+- --in-process-gpu alone moves viz into the browser process (window_manager_ now
+  present, surface_ozone PASSES) but then in-process viz tries to create a GL context
+  and hits gl_factory_ozone.cc:62 NOTREACHED ("Expected Mock or Stub, actual:0" ==
+  kGLImplementationNone unhandled).
+- --disable-gpu alone leaves viz out-of-process -> surface_ozone again.
+
+FIX (verified on device, renders news.naver.com fully, reproduced 2x back-to-back,
+zero crashes; contrast: 100% crash/hang without):
+    content_shell --in-process-gpu --disable-gpu https://news.naver.com
+  --in-process-gpu puts the display compositor in the browser process (the process that
+  owns the BWindow / HaikuWindowManager) and --disable-gpu forces software compositing
+  so no GL context is ever created. The earlier "render / hang / crash" variance
+  ("Heisenbug") was just which way the same broken software-compositing path fell over
+  on a given run; forcing the correct path makes naver deterministic.
+
+Permanent fix DONE (baked in; no flags needed): port/port-content-shell-ui.py now
+also patches content/shell/app/shell_main_delegate.cc BasicStartupComplete to append
+switches::kInProcessGPU + switches::kDisableGpu when BUILDFLAG(IS_HAIKU). Rebuilt
+content_shell, redeployed to csdata, and confirmed on the renku-arm64 desktop that
+`./content_shell https://news.naver.com` (NO flags) renders news.naver.com fully
+(broadcaster logos + LIVE video thumbnail images loaded), zero crashes. The x86
+session's link-corruption fix is unrelated; arm64 never had a blob problem.
