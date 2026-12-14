@@ -86,6 +86,10 @@ python3 "$HERE/port-rlimit.py" "$SRC"
 # instead of leaving a white page.
 python3 "$HERE/port-oom-exit.py" "$SRC"
 
+# The Hanja list goes under the start of the composition: forward the
+# composition's character bounds to the input method when they arrive.
+python3 "$HERE/port-ime-composition-bounds.py" "$SRC"
+
 for f in $(cd "$HERE/files" && find . -type f); do
 	mkdir -p "$SRC/$(dirname "${f#./}")"
 	cp "$HERE/files/${f#./}" "$SRC/${f#./}"
