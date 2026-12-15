@@ -13,7 +13,7 @@ RenkuOS images, is the case it was written for.
                  [--mem MB] [--smp N] [--page-timeout S] [--keep]
                  [--ime] [--imeprobe FILE] [--cookies] [--no-pages]
 
-Example, as run on the build Mac (Apple Silicon, hvf), about 75 seconds:
+Example, as run on an Apple Silicon Mac (hvf), about 75 seconds:
 
     smoke/run.sh ~/Workspace/renku-arm64-build/renku-arm64.iso
     smoke/run.sh ~/Workspace/renku-arm64-build/renku-arm64.iso \
@@ -177,7 +177,7 @@ the user.
 
 ## Status
 
-- arm64: run end to end on the build Mac against
+- arm64: run end to end on an Apple Silicon Mac against
   `renku-arm64-build/renku-arm64.iso` (hrev60072+578, 2026-11-13) with
   rchromium 154.0.8036.0-31 from the repository and from a local `.hpkg`;
   three pages PASS, and an unresolvable host FAILs as it should.

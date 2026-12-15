@@ -6,7 +6,7 @@ Moved verbatim from AGENTS.md on 2026-12-14. The paths are as of 2026-09-20 and 
 
 **Where any of this lives.** None of it is in this repository, and the
 directory is misnamed, which costs a session its first twenty minutes every
-time. On `the build Mac`:
+time. On the Apple Silicon build Mac:
 
 - `~/rtwitter-test/` -- despite the name, the arm64 Chromium VM workspace.
   `renku.image` (the Haiku arm64 guest), `xfer.img` (the FAT32 transfer disk

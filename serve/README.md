@@ -2,7 +2,7 @@
 
 The VM has no ssh, no curl and no python, and USB hot-plug does not enumerate,
 so there are exactly two ways in: QMP keyboard events, and HTTP from the host.
-`~/rtwitter-test/` on `the build Mac` is the working copy of this
+`~/rtwitter-test/` on the build Mac is the working copy of this
 directory; a plain `python3 -m http.server 8000` serves it, and the guest
 reaches it at `10.0.2.2:8000`.
 
