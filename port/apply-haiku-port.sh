@@ -90,6 +90,17 @@ python3 "$HERE/port-oom-exit.py" "$SRC"
 # composition's character bounds to the input method when they arrive.
 python3 "$HERE/port-ime-composition-bounds.py" "$SRC"
 
+# Memory pressure: a Haiku evaluator (files/components/memory_pressure),
+# the monitor created on Haiku, the level forwarded to renderers, and
+# WebContents::Discard() allowed, for the shell's discarder
+# (shell_platform_delegate_haiku.cc). BUILDING.md, "Memory pressure and
+# discarding".
+python3 "$HERE/port-memory-pressure.py" "$SRC"
+
+# --disk-cache-size=<bytes> caps the HTTP and code caches, as in Chrome; the
+# launcher passes it. After port-shell-profile.py.
+python3 "$HERE/port-shell-disk-cache.py" "$SRC"
+
 for f in $(cd "$HERE/files" && find . -type f); do
 	mkdir -p "$SRC/$(dirname "${f#./}")"
 	cp "$HERE/files/${f#./}" "$SRC/${f#./}"

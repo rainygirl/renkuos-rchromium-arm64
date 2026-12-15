@@ -155,11 +155,60 @@ memory_warning_mb=400    # warn below 400 MB instead of 256
 `RCH_MEMORY_WARNING=0` and `RCH_MEMORY_WARNING_MB=<MB>` do the same for one
 launch. The watcher is `packaging/memory-watch.sh`.
 
-R Chromium does not yet unload pages you have not looked at for a while when
-memory runs low, as Chrome does with its tabs: Chromium on Haiku has no
-memory pressure monitor, and the content shell R Chromium is built on has no
-tab manager to act on one. No launcher switch turns that on; it needs a
-change to the browser (see BUILDING.md, "Memory pressure and discarding").
+### Low memory
+
+When free memory runs short, R Chromium frees memory by itself, as Chrome
+does:
+
+- Below 25 % of RAM free, the pages drop what they can rebuild: cached
+  images and fonts, JavaScript garbage, the back/forward cache.
+- Below 12 % free, it also unloads the window that has been in the
+  background for the longest, if that has been at least 5 minutes: the
+  page is closed to free its memory, the window stays, its title says
+  "(unloaded to free memory)", and a notification names the page. Switch
+  to the window and the page loads again (form contents and the scroll
+  position are lost, as in Chrome). It never unloads the window you are
+  using, a page playing sound or one still loading, and it unloads at most
+  one window every 30 seconds.
+
+```
+memory_pressure=30,15    # in launcher.conf: percent of RAM free (default 25,12)
+memory_pressure=off      # no memory pressure handling at all
+discard_after_min=10     # unload only windows unused for 10 minutes (default 5)
+discard_after_min=off    # free caches, but never unload a window
+```
+
+`RCH_MEMORY_PRESSURE` and `RCH_DISCARD_AFTER_MIN` do the same for one launch.
+Installed web apps use the defaults.
+
+### Disk use
+
+The page cache and the script cache are each kept to a limit that suits the
+disk: 64 MB when the volume holding the profile has less than 4 GB free, and
+256 MB otherwise (Chromium alone would take up to 320 MB for the page cache).
+If the caches have grown past twice the limit (under an older version, for
+example), the launcher empties them before the browser starts.
+
+```
+disk_cache_mb=128        # in launcher.conf: a fixed limit in MB
+disk_cache_mb=auto       # 64 or 256 MB from the free space (the default)
+disk_cache_mb=off        # Chromium's own sizes, and no emptying
+```
+
+`RCH_DISK_CACHE_MB=<MB>` does the same for one launch.
+
+To free the space now, close every R Chromium window (and any installed web
+app) and run
+
+```sh
+rchromium --clean-profile
+```
+
+It deletes the caches of the profile (`~/config/settings/content_shell`, or
+the directory given after it) -- the page, script and GPU caches, service
+worker caches and leftover blob files -- and says how much space that freed.
+Cookies, history, bookmarks, site data, extensions and settings are not
+touched. It does nothing while R Chromium is running.
 
 ## Uninstall
 

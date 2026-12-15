@@ -145,11 +145,55 @@ R Chromium이 실행되는 동안 런처가 20초마다 남은 메모리를 확�
 기준을 바꾸려면 `memory_warning_mb=400`처럼 MB 단위로 쓰세요. 한 번만 바꿀
 때는 `RCH_MEMORY_WARNING=0`, `RCH_MEMORY_WARNING_MB=<MB>`를 설정합니다.
 
-Chrome이 탭에 하듯 메모리가 부족할 때 한동안 보지 않은 페이지를 스스로
-내려놓는 기능은 아직 없습니다. Haiku의 Chromium에는 메모리 압박 감시기가 없고,
-R Chromium의 바탕인 content shell에는 그 신호를 받아 처리할 탭 관리자가
-없습니다. 런처 스위치로는 켤 수 없고 브라우저 수정이 필요합니다(BUILDING.md,
-"Memory pressure and discarding").
+### 메모리가 부족할 때
+
+여유 메모리가 줄어들면 R Chromium은 Chrome처럼 스스로 메모리를 비웁니다.
+
+- 여유 메모리가 RAM의 25 % 아래로 내려가면 페이지들이 다시 만들 수 있는
+  것들(캐시된 이미지와 글꼴, JavaScript 가비지, 뒤로 가기 캐시)을 버립니다.
+- 12 % 아래로 내려가면 가장 오래 뒤에 있던 창의 페이지도 내려놓습니다(그 창이
+  5분 이상 쓰이지 않았을 때). 페이지를 닫아 메모리를 비우고 창은 남겨 두며,
+  창 제목에 "(unloaded to free memory)"가 붙고 어떤 페이지인지 알림이 뜹니다.
+  그 창으로 돌아가면 페이지를 다시 불러옵니다(Chrome처럼 입력하던 내용과 스크롤
+  위치는 사라집니다). 지금 쓰는 창, 소리를 내는 페이지, 아직 불러오는 페이지는
+  내려놓지 않으며, 30초에 창 하나까지만 내려놓습니다.
+
+```
+memory_pressure=30,15    # launcher.conf: RAM 대비 여유 비율 % (기본 25,12)
+memory_pressure=off      # 메모리 압박 처리를 하지 않음
+discard_after_min=10     # 10분 이상 안 쓴 창만 내려놓음 (기본 5)
+discard_after_min=off    # 캐시는 비우되 창은 내려놓지 않음
+```
+
+한 번만 바꿀 때는 `RCH_MEMORY_PRESSURE`, `RCH_DISCARD_AFTER_MIN`을 씁니다.
+설치한 웹 앱은 기본값을 씁니다.
+
+### 디스크 사용량
+
+페이지 캐시와 스크립트 캐시는 각각 디스크에 맞는 한도로 유지됩니다. 프로필이
+있는 볼륨의 여유 공간이 4 GB보다 적으면 64 MB, 아니면 256 MB입니다(Chromium에
+맡겨 두면 페이지 캐시만 320 MB까지 씁니다). 캐시가 한도의 두 배를 넘게
+자라 있으면(예: 이전 버전에서) 런처가 브라우저를 시작하기 전에 비웁니다.
+
+```
+disk_cache_mb=128        # launcher.conf: MB 단위 고정 한도
+disk_cache_mb=auto       # 여유 공간에 따라 64 또는 256 MB (기본값)
+disk_cache_mb=off        # Chromium 자체 크기, 비우지 않음
+```
+
+한 번만 바꿀 때는 `RCH_DISK_CACHE_MB=<MB>`를 설정합니다.
+
+지금 바로 공간을 비우려면 R Chromium 창(설치한 웹 앱 포함)을 모두 닫고
+다음을 실행합니다.
+
+```sh
+rchromium --clean-profile
+```
+
+프로필(`~/config/settings/content_shell`, 또는 뒤에 적은 디렉터리)의 캐시 --
+페이지·스크립트·GPU 캐시, 서비스 워커 캐시, 남은 blob 파일 -- 를 지우고 얼마나
+비웠는지 알려 줍니다. 쿠키, 방문 기록, 북마크, 사이트 데이터, 확장 기능, 설정은
+건드리지 않습니다. R Chromium이 실행 중이면 아무것도 지우지 않습니다.
 
 ## 제거
 

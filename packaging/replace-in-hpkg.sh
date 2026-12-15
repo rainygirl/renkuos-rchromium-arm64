@@ -23,6 +23,15 @@
 # that keeps attributes on BFS. The Linux build of the tool keeps them only
 # with the attribute emulation of the Haiku build tree it comes from, so run
 # it inside that build container. Check the result with `package list -a`.
+#
+# That emulation keeps each file's attributes in a directory named after the
+# file's inode number (<generated>/attributes/<inode>) and never removes one
+# when the file goes. A file that later gets the same inode -- a new launcher
+# script, a library extracted here -- silently carries the dead file's
+# attributes into the package: an icon, a MIME type, the application
+# signature. With HAIKU_ATTRIBUTES_DIR=<generated>/attributes the stale
+# directories (inodes no file on that filesystem has any more) are removed
+# first. The work directory must be on the same filesystem (TMPDIR).
 set -eu
 
 OLD=${1:?old hpkg}; REV=${2:?new revision}; OUT=${3:?out dir}; shift 3
@@ -32,6 +41,21 @@ case $REV in *[!0-9]*|'') echo "revision must be a number" >&2; exit 1 ;; esac
 
 OLD=$(cd "$(dirname "$OLD")" && pwd)/$(basename "$OLD")
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
+
+if [ -n "${HAIKU_ATTRIBUTES_DIR:-}" ]; then
+	A=$HAIKU_ATTRIBUTES_DIR
+	[ -d "$A" ] || { echo "$A: no such directory" >&2; exit 1; }
+	live=$(mktemp "${TMPDIR:-/tmp}/live-inodes.XXXXXX")
+	find "$(df -P "$A" | awk 'NR == 2 {print $NF}')" -xdev -printf '%i\n' 2>/dev/null |
+		sort -u > "$live"
+	n=0
+	for i in $(ls "$A" | grep -E '^[0-9]+$' | sort -u | comm -23 - "$live"); do
+		rm -rf "${A:?}/$i"
+		n=$((n + 1))
+	done
+	rm -f "$live"
+	echo "removed $n stale attribute directories from $A" >&2
+fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/replace-in-hpkg.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 mkdir "$W/x"

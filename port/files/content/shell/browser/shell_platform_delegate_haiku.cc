@@ -18,9 +18,14 @@
 #include <string>
 #include <vector>
 
+#include "base/command_line.h"
+#include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/location.h"
 #include "base/logging.h"
+#include "base/memory/memory_pressure_listener.h"
+#include "base/memory/ptr_util.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/strings/utf_string_conversions.h"
@@ -41,6 +46,10 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "base/process/kill.h"
+#include "base/process/launch.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/task/thread_pool.h"
+#include "content/public/browser/navigation_controller.h"
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
 #include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
 #include "third_party/skia/include/core/SkBitmap.h"
@@ -392,6 +401,201 @@ class OutOfMemoryObserver final : public content::WebContentsObserver {
   }
 };
 
+// ----------------------------------------------------------------- discard
+//
+// Chrome unloads tabs nobody has looked at for a while when memory runs
+// short; its tab manager is not in content_shell. This is the shell's own:
+// one window is one page here, so on CRITICAL memory pressure (from the
+// Haiku SystemMemoryPressureEvaluator, port-memory-pressure.py) it discards
+// the window that has not been active for the longest -- WebContents::
+// Discard() frees the page and its renderer's share of memory but keeps the
+// window and its history -- and reloads it when the window is activated
+// again. Never the active window, nor one that plays sound, is being
+// captured or is still loading, nor one active within the last
+// --rch-discard=<minutes> (default 5; "off" turns discarding off). At most
+// one window per kMinInterval, so the memory one discard frees is counted
+// before the next.
+class ShellDiscarder final : public base::MemoryPressureListener {
+ public:
+  static constexpr char kSwitch[] = "rch-discard";
+  static constexpr base::TimeDelta kMinInterval = base::Seconds(30);
+
+  // Null when the command line turns discarding off.
+  static std::unique_ptr<ShellDiscarder> Create() {
+    base::TimeDelta min_inactive = base::Minutes(5);
+    const base::CommandLine* command_line =
+        base::CommandLine::ForCurrentProcess();
+    if (command_line->HasSwitch(kSwitch)) {
+      const std::string value = command_line->GetSwitchValueASCII(kSwitch);
+      int minutes = 0;
+      if (value == "off") {
+        LOG(ERROR) << "[RCH] discarding off";
+        return nullptr;
+      }
+      if (base::StringToInt(value, &minutes) && minutes >= 0) {
+        min_inactive = base::Minutes(minutes);
+      } else {
+        LOG(ERROR) << "[RCH] --" << kSwitch << "=" << value
+                   << ": want minutes or off";
+      }
+    }
+    return base::WrapUnique(new ShellDiscarder(min_inactive));
+  }
+
+  ~ShellDiscarder() override { instance_ = nullptr; }
+
+  static ShellDiscarder* Get() { return instance_; }
+
+  void AddWindow(Shell* shell, gfx::AcceleratedWidget widget) {
+    Entry& entry = entries_[shell];
+    entry.widget = widget;
+    entry.last_active = base::TimeTicks::Now();
+    entry.active = true;
+  }
+
+  void RemoveWindow(Shell* shell) { entries_.erase(shell); }
+
+  void OnActivationChanged(Shell* shell, bool active) {
+    auto it = entries_.find(shell);
+    if (it == entries_.end()) {
+      return;
+    }
+    // Both edges: a window was in use until the moment it lost activation.
+    it->second.last_active = base::TimeTicks::Now();
+    it->second.active = active;
+    WebContents* contents = shell->web_contents();
+    if (!active || contents == nullptr || !contents->WasDiscarded()) {
+      return;
+    }
+    LOG(ERROR) << "[RCH] reloading discarded "
+               << contents->GetLastCommittedURL().spec();
+    // A Haiku window behind others stays VISIBLE to aura, so WasShown()
+    // never comes to reload it; do it here.
+    contents->GetController().LoadIfNecessary();
+    ui::HaikuToolbarSetTitle(it->second.widget, it->second.title);
+  }
+
+ protected:
+  void OnMemoryPressure(base::MemoryPressureLevel level) override {
+    if (level != base::MEMORY_PRESSURE_LEVEL_CRITICAL) {
+      return;
+    }
+    const base::TimeTicks now = base::TimeTicks::Now();
+    if (!last_discard_.is_null() && now - last_discard_ < kMinInterval) {
+      return;
+    }
+    Shell* victim = nullptr;
+    base::TimeTicks oldest;
+    for (Shell* shell : Shell::windows()) {
+      auto it = entries_.find(shell);
+      if (it == entries_.end() || it->second.active ||
+          now - it->second.last_active < min_inactive_) {
+        continue;
+      }
+      WebContents* contents = shell->web_contents();
+      if (contents == nullptr || contents->WasDiscarded() ||
+          contents->IsLoading() || contents->IsCurrentlyAudible() ||
+          contents->IsBeingCaptured() ||
+          !contents->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
+        continue;
+      }
+      if (victim == nullptr || it->second.last_active < oldest) {
+        victim = shell;
+        oldest = it->second.last_active;
+      }
+    }
+    if (victim == nullptr) {
+      // CRITICAL comes every 5 s while it lasts; say so once a minute.
+      if (last_none_log_.is_null() || now - last_none_log_ >= base::Minutes(1)) {
+        last_none_log_ = now;
+        LOG(ERROR) << "[RCH] memory is critical; no window to discard";
+      }
+      return;
+    }
+    WebContents* contents = victim->web_contents();
+    Entry& entry = entries_[victim];
+    entry.title = base::UTF16ToUTF8(contents->GetTitle());
+    std::string page = entry.title;
+    if (page.empty()) {
+      page = contents->GetLastCommittedURL().host();
+    }
+    contents->Discard(base::DoNothing());
+    if (!contents->WasDiscarded()) {
+      return;
+    }
+    last_discard_ = now;
+    LOG(ERROR) << "[RCH] memory is critical; discarded "
+               << contents->GetLastCommittedURL().spec() << " (inactive "
+               << (now - entry.last_active).InSeconds() << " s)";
+    // In the window itself, until it is activated and reloads.
+    ui::HaikuToolbarSetTitle(entry.widget,
+                             page + " (unloaded to free memory)");
+    Notify(page);
+  }
+
+ private:
+  struct Entry {
+    gfx::AcceleratedWidget widget = gfx::kNullAcceleratedWidget;
+    base::TimeTicks last_active;
+    bool active = false;
+    std::string title;  // The page's, while it is discarded.
+  };
+
+  explicit ShellDiscarder(base::TimeDelta min_inactive)
+      : registration_(
+            // The tag only names the listener for the registry's statistics;
+            // a new one would touch a //base header and rebuild everything.
+            base::MemoryPressureListenerTag::kBackgroundTabLoadingPolicy,
+            this),
+        min_inactive_(min_inactive) {
+    instance_ = this;
+    LOG(ERROR) << "[RCH] discarding windows inactive for "
+               << min_inactive_.InMinutes() << " min on critical memory";
+  }
+
+  // One notification per discard, through Haiku's `notify`; each replaces
+  // the last (same message ID).
+  static void Notify(const std::string& page) {
+    base::FilePath exe;
+    base::PathService::Get(base::FILE_EXE, &exe);
+    std::vector<std::string> argv = {
+        "/bin/notify", "--type", "information", "--group", "R Chromium",
+        "--messageID", "rchromium-discard", "--title",
+        "A page was unloaded to free memory"};
+    if (!exe.empty()) {
+      argv.push_back("--icon");
+      argv.push_back(exe.value());
+    }
+    argv.push_back("\"" + page +
+                   "\" was unloaded because memory is low. It loads again "
+                   "when you switch to its window.");
+    base::ThreadPool::PostTask(
+        FROM_HERE,
+        {base::MayBlock(), base::WithBaseSyncPrimitives(),
+         base::TaskPriority::USER_VISIBLE},
+        base::BindOnce(
+            [](std::vector<std::string> argv) {
+              base::Process process =
+                  base::LaunchProcess(argv, base::LaunchOptions());
+              int exit_code;
+              if (process.IsValid()) {
+                process.WaitForExit(&exit_code);  // Reaps it.
+              }
+            },
+            std::move(argv)));
+  }
+
+  static ShellDiscarder* instance_;
+
+  base::MemoryPressureListenerRegistration registration_;
+  const base::TimeDelta min_inactive_;
+  base::flat_map<Shell*, Entry> entries_;
+  base::TimeTicks last_discard_;
+  base::TimeTicks last_none_log_;
+};
+
+ShellDiscarder* ShellDiscarder::instance_ = nullptr;
+
 // One per Shell. Receives toolbar events (on the UI thread, posted by the
 // ozone bridge) and turns them into Shell navigation.
 class ShellToolbarObserver final : public ui::HaikuToolbarObserver {
@@ -461,6 +665,12 @@ class ShellToolbarObserver final : public ui::HaikuToolbarObserver {
     Shell::CreateNewWindow(shell_->web_contents()->GetBrowserContext(),
                            GURL("https://www.google.com/"), nullptr,
                            gfx::Size());
+  }
+
+  void OnWindowActivationChanged(bool active) override {
+    if (ShellDiscarder* discarder = ShellDiscarder::Get()) {
+      discarder->OnActivationChanged(shell_, active);
+    }
   }
 
   // Add/show bookmarks live entirely in the shim's toolbar now (UrlStore
@@ -578,6 +788,7 @@ struct ShellPlatformDelegate::ShellData {
 struct ShellPlatformDelegate::PlatformData {
   std::unique_ptr<ShellPlatformDataAura> aura;
   raw_ptr<Shell> aura_shell = nullptr;
+  std::unique_ptr<ShellDiscarder> discarder;
 };
 
 ShellPlatformDelegate::ShellPlatformDelegate() = default;
@@ -587,6 +798,7 @@ void ShellPlatformDelegate::Initialize(const gfx::Size& default_window_size) {
   platform_ = std::make_unique<PlatformData>();
   platform_->aura =
       std::make_unique<ShellPlatformDataAura>(default_window_size);
+  platform_->discarder = ShellDiscarder::Create();
 }
 
 // A window no bigger than the screen from `origin` on: content_shell's
@@ -656,6 +868,9 @@ void ShellPlatformDelegate::CreatePlatformWindow(
   shell_data.toolbar_observer = std::make_unique<ShellToolbarObserver>(shell);
   ui::SetHaikuToolbarObserver(shell_data.widget,
                               shell_data.toolbar_observer.get());
+  if (ShellDiscarder* discarder = ShellDiscarder::Get()) {
+    discarder->AddWindow(shell, shell_data.widget);
+  }
 }
 
 gfx::NativeWindow ShellPlatformDelegate::GetNativeWindow(Shell* shell) {
@@ -667,6 +882,9 @@ void ShellPlatformDelegate::CleanUp(Shell* shell) {
   DCHECK(shell_data_map_.contains(shell));
   ShellData& shell_data = shell_data_map_[shell];
   ui::SetHaikuToolbarObserver(shell_data.widget, nullptr);
+  if (ShellDiscarder* discarder = ShellDiscarder::Get()) {
+    discarder->RemoveWindow(shell);
+  }
   extensions::ShellExtensions::ToolbarWindowDestroyed(shell_data.widget);
   aura::WindowTreeHost* host = shell_data.aura->host();
   host->RemoveObserver(shell_data.resize_observer.get());

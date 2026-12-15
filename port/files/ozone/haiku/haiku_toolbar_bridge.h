@@ -38,6 +38,8 @@ class HaikuToolbarObserver {
                                         const gfx::Rect& anchor) {}
   // Command+N or Command+T: open a new browser window.
   virtual void OnNewWindow() {}
+  // The window became the active one (true) or stopped being it (false).
+  virtual void OnWindowActivationChanged(bool active) {}
 
  protected:
   ~HaikuToolbarObserver() = default;

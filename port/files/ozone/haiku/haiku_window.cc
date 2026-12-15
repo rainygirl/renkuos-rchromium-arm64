@@ -364,6 +364,12 @@ HaikuWindow* HaikuWindow::ForWidget(gfx::AcceleratedWidget widget) {
 
 void HaikuWindow::OnActivationChangedFromWindowThread(bool active) {
   delegate_->OnActivationChanged(active);
+  // Aura does not track activation for the shell (WindowTreeHostPlatform's
+  // OnActivationChanged is empty), so tell the delegate directly: it reloads
+  // a page it discarded when its window comes to the front.
+  if (HaikuToolbarObserver* obs = GetHaikuToolbarObserver(widget_)) {
+    obs->OnWindowActivationChanged(active);
+  }
 }
 
 void HaikuWindow::UpdateWindowState(PlatformWindowState new_state) {
