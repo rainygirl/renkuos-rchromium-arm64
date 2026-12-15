@@ -29,10 +29,11 @@ rm -f "$APP"/*.log
 cp "$HERE/assets/rchromium.hvif" "$APP/"
 
 # The launcher (packaging/rchromium-launcher.sh, the one the published
-# packages carry) and the update notice it starts.
+# packages carry) and the update notice and low-memory warning it starts.
 cp "$HERE/packaging/rchromium-launcher.sh" "$APP/R Chromium"
 cp "$HERE/packaging/update-check.sh" "$APP/update-check.sh"
-chmod 755 "$APP/update-check.sh"
+cp "$HERE/packaging/memory-watch.sh" "$APP/memory-watch.sh"
+chmod 755 "$APP/update-check.sh" "$APP/memory-watch.sh"
 chmod 755 "$APP/R Chromium" "$APP/content_shell"
 chmod -R a+rX "$APP"
 

@@ -9,7 +9,8 @@
 #
 #   packaging/replace-in-hpkg.sh rchromium-154.0.8036.0-33-arm64.hpkg 34 out \
 #       "apps/RChromium/R Chromium=packaging/rchromium-launcher.sh" \
-#       "apps/RChromium/update-check.sh=packaging/update-check.sh"
+#       "apps/RChromium/update-check.sh=packaging/update-check.sh" \
+#       "apps/RChromium/memory-watch.sh=packaging/memory-watch.sh"
 #
 # The package is extracted, each file is written over the old one in place
 # (so the old file keeps its attributes: the launcher's icon, type and
