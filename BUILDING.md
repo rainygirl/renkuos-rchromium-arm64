@@ -264,17 +264,26 @@ through `llvm-strip`, as the published packages have them); the shim in
 `lib/` stays unless `haiku_shim/` changed. -35 (arm64) and -26 (x86_64) were
 made like this from -34 and -25, in about a minute each.
 
-It writes over the old launcher in place, so the launcher keeps its icon,
-type and signature attributes, and it keeps the old package's compression
-unless `HPKG_COMPRESSION=zlib|zstd` says otherwise. The published arm64 -33
-is zstd, against the zlib rule above, and installs; x86_64 -24 is zlib. The Linux build of
-`package` keeps attributes only through the attribute emulation of its own
-Haiku build tree, so run it inside that build container; check with
-`package list -a`. That emulation files attributes by inode number and never
-forgets a deleted file's, so a new file can come out with a dead file's icon
-and signature (the first -35 build gave `clean-profile.sh` an icon this way).
-Set `HAIKU_ATTRIBUTES_DIR=<generated>/attributes` and the script first drops
-the entries no live inode has.
+It drops every file attribute of the old package and sets the launcher's
+again -- `BEOS:TYPE` text/x-shellscript, `BEOS:APP_SIG`
+application/x-vnd.rainygirl-RChromium and `BEOS:ICON` from
+`apps/RChromium/rchromium.hvif`, as `packaging/x86_64/make-hpkg.sh` does --
+and checks that the new package has these three and no others. arm64
+packages come out zlib; others keep the old package's compression unless
+`HPKG_COMPRESSION=zlib|zstd` says otherwise (the published arm64 -33 and -35
+are zstd, against the zlib rule above, and install; x86_64 -24 is zlib).
+
+Run it on Haiku, or inside the build container (`GENERATED=<generated>`,
+default `/root/renku-arm64-work/generated.arm64`). The Linux builds of
+`package` and `addattr` keep attributes in their build tree's attribute
+emulation, which files them by inode number and never forgets a deleted
+file's, so a new file can come out with a dead file's icon and signature
+(the first -35 build gave `clean-profile.sh` an icon this way; the published
+-35 still carries an installed rchromium_x86's `SYS:PACKAGE` attributes on a
+dozen files, and a font with the launcher's type, signature and icon). The
+script therefore runs them with a private copy of their libraries whose
+emulation uses an empty directory of the run; the build tree's database is
+neither read nor changed.
 
 Maintainers publish releases.
 
