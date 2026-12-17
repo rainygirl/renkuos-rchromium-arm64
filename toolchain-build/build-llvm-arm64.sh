@@ -35,6 +35,7 @@ LINK_JOBS="${LINK_JOBS:-2}"
 NINJA="$GB/ninja-host/ninja"
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PKG=$(find "$G/objects/linux" -name package -type f -perm -u+x 2>/dev/null | head -1)
+. "$(dirname "${BASH_SOURCE[0]}")/package-create.sh"
 
 log() { printf '\n=== %s\n' "$*"; }
 
@@ -217,5 +218,5 @@ EOF
 
 OUT="${1:-$LB/llvm_clang-$VER-1-arm64.hpkg}"
 rm -f "$OUT"
-( cd "$ST/boot/system" && "$PKG" create -q "$OUT" )
+package_create "$ST/boot/system" "$OUT"
 echo "built $OUT ($(du -h "$OUT" | cut -f1))"

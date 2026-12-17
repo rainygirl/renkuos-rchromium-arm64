@@ -54,7 +54,22 @@ extract() {	# hpkg dest-dir
 		docker exec "$c" rm -rf "$d"
 		docker exec "$c" mkdir -p "$d/x"
 		docker cp "$1" "$c:$d/p.hpkg" >/dev/null
-		docker exec "$c" sh -c "cd $d/x && $t extract ../p.hpkg"
+		# The Linux build of `package` files the attributes of what it
+		# extracts in its build tree's attribute emulation, by inode number,
+		# where they outlive the files and turn up on whatever file gets the
+		# inode next (in packages made there later). So it runs with a copy
+		# of its libraries whose emulation uses an empty directory of this
+		# run (the path in libroot_build.so swapped for one as long).
+		docker exec -i "$c" sh -s "$(dirname "$t")/../../../../lib" "$d" <<'EOS'
+set -e
+mkdir "$2/lib" && cp "$1"/*.so "$2/lib/"
+old=$(grep -ao '/[[:alnum:]/._-]*/attributes' "$2/lib/libroot_build.so" | head -1)
+new="$2/a"; while [ ${#new} -lt ${#old} ]; do new="${new}a"; done
+[ -n "$old" ] && [ ${#new} -eq ${#old} ] || { echo "cannot redirect $old" >&2; exit 1; }
+OLD=$old NEW=$new perl -0777 -pi -e 's/\Q$ENV{OLD}\E\0/$ENV{NEW}\0/' "$2/lib/libroot_build.so"
+grep -q "$new" "$2/lib/libroot_build.so" && mkdir "$new"
+EOS
+		docker exec "$c" sh -c "cd $d/x && LD_LIBRARY_PATH=$d/lib $t extract ../p.hpkg"
 		docker cp "$c:$d/x/." "$2/" >/dev/null
 		docker exec "$c" rm -rf "$d"
 	fi

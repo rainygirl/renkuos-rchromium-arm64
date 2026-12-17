@@ -9,6 +9,7 @@ G="${RENKU_GEN:-/root/gen-kd}"
 VER="${PYTHON_VERSION:-3.14.7}"
 OUT="${1:-$PB/python3.14-$VER-1-arm64.hpkg}"
 PKG=$(find "$G/objects/linux" -name package -type f -perm -u+x 2>/dev/null | head -1)
+. "$(dirname "${BASH_SOURCE[0]}")/package-create.sh"
 S="$PB/stage/boot/system"
 
 [ -d "$S" ] || { echo "no staged tree at $S -- run build-python-arm64.sh first" >&2; exit 1; }
@@ -84,6 +85,6 @@ urls {
 EOF
 
 rm -f "$OUT"
-( cd "$S" && "$PKG" create -q "$OUT" )
+package_create "$S" "$OUT"
 rm -f "$S/.PackageInfo"
 echo "built $OUT ($(du -h "$OUT" | cut -f1))"

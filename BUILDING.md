@@ -268,7 +268,12 @@ It drops every file attribute of the old package and sets the launcher's
 again -- `BEOS:TYPE` text/x-shellscript, `BEOS:APP_SIG`
 application/x-vnd.rainygirl-RChromium and `BEOS:ICON` from
 `apps/RChromium/rchromium.hvif`, as `packaging/x86_64/make-hpkg.sh` does --
-and checks that the new package has these three and no others. arm64
+and checks that the new package has these three and no others. For
+renkuos-rchromium-x86's `rchromium_x86`, whose launcher is
+`apps/RChromium/rchromium.sh` and whose `apps/RChromium/R Chromium` is the
+browser binary, the launcher gets those three and the binary keeps its icon,
+its own signature (`application/x-vnd.rchromium-native`) and the ELF
+application type: six in all. arm64
 packages come out zlib; others keep the old package's compression unless
 `HPKG_COMPRESSION=zlib|zstd` says otherwise (the published arm64 -33 and -35
 are zstd, against the zlib rule above, and install; x86_64 -24 is zlib).

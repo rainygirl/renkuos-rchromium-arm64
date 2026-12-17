@@ -14,6 +14,7 @@ CT=/root/gen-arm64/cross-tools-arm64/bin/aarch64-unknown-haiku
 NINJA_V=1.12.1
 JOBS="${JOBS:-8}"
 PKG=$(find "$G/objects/linux" -name package -type f -perm -u+x 2>/dev/null | head -1)
+. "$(dirname "${BASH_SOURCE[0]}")/package-create.sh"
 
 log() { printf '\n=== %s\n' "$*"; }
 
@@ -145,5 +146,5 @@ EOF
 
 OUT="${1:-$GB/gn_ninja-1.12.1-1-arm64.hpkg}"
 rm -f "$OUT"
-( cd "$ST/boot/system" && "$PKG" create -q "$OUT" )
+package_create "$ST/boot/system" "$OUT"
 echo "built $OUT ($(du -h "$OUT" | cut -f1))"

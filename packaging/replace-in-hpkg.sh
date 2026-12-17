@@ -27,6 +27,12 @@
 # SYS:PACKAGE attributes of an installed rchromium_x86 on a dozen files, and
 # a font with the launcher's type, signature and icon.
 #
+# rchromium_x86 (renkuos-rchromium-x86, 32-bit x86) is laid out differently:
+# its launcher is apps/RChromium/rchromium.sh, which gets those three, and
+# apps/RChromium/R Chromium is the browser itself, which keeps its icon and
+# its own signature (application/x-vnd.rchromium-native, from its resources)
+# with the ELF application type: six attributes in all.
+#
 # Needs Haiku's `package` and `addattr`. On Haiku they are the system's
 # (PACKAGE_TOOL overrides `package`). Elsewhere, run it in the RenkuOS build
 # container: GENERATED (default /root/renku-arm64-work/generated.arm64) is
@@ -83,11 +89,21 @@ for m in "$@"; do
 done
 
 drop_attributes
-L="$W/x/apps/RChromium/R Chromium"
-[ -f "$L" ] && [ -f "$W/x/apps/RChromium/rchromium.hvif" ] || { echo "no launcher or icon in the package" >&2; exit 1; }
+A=$W/x/apps/RChromium
+case $(sed -n 's/^name[[:space:]]*//p' "$W/x/.PackageInfo" | head -1) in
+rchromium_x86) L=$A/rchromium.sh; B="$A/R Chromium"; expect=6 ;;
+*) L="$A/R Chromium"; B=; expect=3 ;;
+esac
+[ -f "$L" ] && [ -f "$A/rchromium.hvif" ] || { echo "no launcher or icon in the package" >&2; exit 1; }
 "$ADDATTR" -t mime BEOS:TYPE text/x-shellscript "$L"
 "$ADDATTR" -t mime BEOS:APP_SIG application/x-vnd.rainygirl-RChromium "$L"
-"$ADDATTR" -f "$W/x/apps/RChromium/rchromium.hvif" -c VICN BEOS:ICON "$L"
+"$ADDATTR" -f "$A/rchromium.hvif" -c VICN BEOS:ICON "$L"
+if [ -n "$B" ]; then
+	[ -f "$B" ] || { echo "no browser binary in the package" >&2; exit 1; }
+	"$ADDATTR" -t mime BEOS:TYPE application/x-vnd.Be-elfexecutable "$B"
+	"$ADDATTR" -t mime BEOS:APP_SIG application/x-vnd.rchromium-native "$B"
+	"$ADDATTR" -f "$A/rchromium.hvif" -c VICN BEOS:ICON "$B"
+fi
 
 info=$W/x/.PackageInfo
 old_ver=$(sed -n 's/^version[[:space:]]*//p' "$info" | head -1)
@@ -109,7 +125,8 @@ z=${HPKG_COMPRESSION:-$z}
 NEW=$OUT/$name-$new_ver-$arch.hpkg
 rm -f "$NEW"
 (cd "$W/x" && "$PKG" create -q -z $z -9 -i "$W/PackageInfo" "$NEW")
-# the launcher's three attributes and nothing else
+# the launcher's three attributes (and rchromium_x86's binary's three) and
+# nothing else
 attrs=$("$PKG" list -a "$NEW" | grep -c '^ *<' || true)
-[ "$attrs" = 3 ] || { echo "$NEW: $attrs file attributes, 3 expected" >&2; "$PKG" list -a "$NEW" | grep -B1 '^ *<' >&2; exit 1; }
+[ "$attrs" = $expect ] || { echo "$NEW: $attrs file attributes, $expect expected" >&2; "$PKG" list -a "$NEW" | grep -B1 '^ *<' >&2; exit 1; }
 echo "$NEW ($z)"
