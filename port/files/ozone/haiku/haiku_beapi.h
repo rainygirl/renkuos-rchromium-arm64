@@ -67,6 +67,7 @@ class HaikuEventBridge : public haiku_shim::Delegate {
   void OnNavigateToURL(const char* utf8) override;
   void OnInstall() override;
   void OnNewWindow() override;
+  void OnSaveImage() override;
   void OnExtensionActionClicked(const char* id,
                                 float x,
                                 float y,
@@ -83,6 +84,8 @@ class HaikuEventBridge : public haiku_shim::Delegate {
                      int key_mark) override;
 
  private:
+  // The buttons down after the last press or release.
+  int held_buttons_ = 0;
   base::WeakPtr<HaikuWindow> window_;
   scoped_refptr<base::SingleThreadTaskRunner> ui_task_runner_;
 };

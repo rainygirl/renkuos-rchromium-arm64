@@ -104,6 +104,10 @@ class Delegate {
   // window. Appended last, like the callbacks above.
   virtual void OnNewWindow() {}
 
+  // "Save image" was picked in the menu ShowImageMenuWindow() opened. Appended
+  // last, like the callbacks above.
+  virtual void OnSaveImage() {}
+
  protected:
   // Not virtual on purpose: the shim never owns or destroys a delegate.
   ~Delegate() {}
@@ -175,6 +179,10 @@ class NativeWindow {
                                         float y,
                                         float width,
                                         float height) = 0;
+
+  // Opens the menu for a right-clicked image, at a point in the content view.
+  // Appended after SetInputMethodRectWindow.
+  virtual void ShowImageMenuWindow(float x, float y) = 0;
 
  protected:
   ~NativeWindow() {}

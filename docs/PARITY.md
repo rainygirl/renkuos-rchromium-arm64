@@ -42,6 +42,11 @@ Checked 2026-12-14 against the port scripts of both trees.
 | reCAPTCHA timers stretched on slow CPUs | no | yes (`port-recaptcha-time.py`) | Written for the VAIO P's Atom. Port it if a slow 64-bit machine shows "reCAPTCHA Timeout". |
 | H.264 video, GMA500 hardware decode | no | yes (`port-video.py`, `port-msvdx.py`) | GMA500 is 32-bit hardware. |
 | 2 MB data pipes reduced | no | yes (`port-datapipe-size.py`) | Low-memory machines only. |
+| Text that is not an address searches Google | yes (`shell_address_input.cc`) | yes (same file) | Published 2026-12-25 in -37 (arm64), -28 (x86_64), -34 (x86). |
+| Address field suggests pages from the history | yes (`haiku_shim.cc`) | yes (`haiku_beapi_views.cc`) | Published 2026-12-25 in -37 (arm64), -28 (x86_64), -34 (x86). |
+| Right click on an image: Save image | yes (`port-shell-address-image.py`) | yes (`port-shell-address-image.py`) | Published 2026-12-25 in -37 (arm64), -28 (x86_64), -34 (x86). Goes through the normal download path. |
+| Middle and right button releases reported as such | yes (`haiku_beapi.cc`) | yes (`haiku_beapi_views.cc`) | They were reported as left, so a middle click opened no window. Published 2026-12-25 in -37 (arm64), -28 (x86_64), -34 (x86). |
+| PartitionAlloc decommits with `MADV_FREE`, not `mmap(MAP_FIXED)` | yes (`port-feature-flags.py`) | yes (`port-memory-pressure.py`) | `mmap(MAP_FIXED)` over part of a reservation makes the kernel commit 16 MB per resident page behind the hole (`compute_area_page_commitment()` in vm.cpp). Published 2026-12-25 in -37 (arm64), -28 (x86_64), -34 (x86). |
 
 ## Open items
 

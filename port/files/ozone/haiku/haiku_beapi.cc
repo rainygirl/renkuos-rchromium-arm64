@@ -153,8 +153,12 @@ void HaikuEventBridge::OnMouseDown(float x,
                                    unsigned int modifiers,
                                    int buttons,
                                    int clicks) {
-  const int button_flags = EventFlagsFromButtons(buttons);
-  int flags = EventFlagsFromModifiers(modifiers) | button_flags;
+  // Haiku reports every button that is down, not the one that changed.
+  const int pressed = buttons & ~held_buttons_;
+  held_buttons_ = buttons;
+  const int button_flags = EventFlagsFromButtons(pressed ? pressed : buttons);
+  int flags =
+      EventFlagsFromModifiers(modifiers) | EventFlagsFromButtons(buttons);
   // The click count rides in `flags`, where MouseEvent::GetClickCount() reads
   // it. The changed-button flags may hold mouse-button bits only:
   // MouseEvent's constructor DCHECKs that, and passing `flags` there made
@@ -177,13 +181,16 @@ void HaikuEventBridge::OnMouseUp(float x,
                                  float y,
                                  unsigned int modifiers,
                                  int buttons) {
-  // On release Haiku reports the buttons still held, which is empty for a
-  // simple click, so name the button from what the message carried.
-  int changed = EventFlagsFromButtons(buttons);
+  // The message names only the buttons still down. The one released has to be
+  // told from the ones that were: a middle click reported as a left release
+  // never opens its link.
+  int changed = EventFlagsFromButtons(held_buttons_ & ~buttons);
+  held_buttons_ = buttons;
   if (changed == EF_NONE) {
     changed = EF_LEFT_MOUSE_BUTTON;
   }
-  const int flags = EventFlagsFromModifiers(modifiers) | changed;
+  const int flags = EventFlagsFromModifiers(modifiers) |
+                    EventFlagsFromButtons(buttons) | changed;
   gfx::PointF location(x, y);
   auto event = std::make_unique<MouseEvent>(EventType::kMouseReleased, location,
                                             location, EventTimeForNow(), flags,
@@ -347,6 +354,11 @@ void HaikuEventBridge::OnInstall() {
 void HaikuEventBridge::OnNewWindow() {
   ui_task_runner_->PostTask(
       FROM_HERE, base::BindOnce(&HaikuWindow::OnToolbarNewWindow, window_));
+}
+
+void HaikuEventBridge::OnSaveImage() {
+  ui_task_runner_->PostTask(
+      FROM_HERE, base::BindOnce(&HaikuWindow::OnSaveImage, window_));
 }
 
 void HaikuEventBridge::OnExtensionActionClicked(const char* id,

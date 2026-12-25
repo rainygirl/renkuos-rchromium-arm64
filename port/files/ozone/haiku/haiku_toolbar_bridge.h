@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "ui/gfx/geometry/point.h"
 #include "ui/gfx/geometry/rect.h"
 #include "ui/gfx/native_ui_types.h"
 
@@ -64,6 +65,12 @@ void HaikuToolbarSetTitle(gfx::AcceleratedWidget widget,
 void HaikuToolbarSetInstallable(gfx::AcceleratedWidget widget,
                                 bool installable,
                                 const std::string& app_name);
+
+// Opens the menu for a right-clicked image at `where`, in the content view's
+// pixels; `save` runs on the UI thread if "Save image" is chosen.
+void HaikuShowImageMenu(gfx::AcceleratedWidget widget,
+                        const gfx::Point& where,
+                        base::OnceClosure save);
 
 // One extension's toolbar button, as it should look for the window's tab.
 struct HaikuToolbarAction {

@@ -432,6 +432,68 @@ EDITS = [
      "#include <sys/syscall.h>\n"
      "#endif\n"),
 
+    # V8 reserves 256 MB of code range in every renderer through this
+    # allocator (gin::V8PlatformPageAllocator), then makes all of it
+    # read/write/execute. Haiku commits memory for every writable page of a
+    # mapping unless it was made with MAP_NORESERVE, so each renderer took
+    # 256 MB of commitment for the 2 MB or so of code it holds: with half a
+    # dozen windows open and no swap, allocations failed in every process with
+    # gigabytes still free.
+    ("base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h",
+     "  int map_flags = MAP_ANONYMOUS | MAP_PRIVATE;\n"
+     "\n"
+     "#if PA_BUILDFLAG(IS_APPLE)\n",
+     "  int map_flags = MAP_ANONYMOUS | MAP_PRIVATE;\n"
+     "\n"
+     "#if defined(__HAIKU__)\n"
+     "  if (accessibility.permissions ==\n"
+     "      PageAccessibilityConfiguration::kInaccessibleWillJitLater) {\n"
+     "    map_flags |= MAP_NORESERVE;\n"
+     "  }\n"
+     "#endif\n"
+     "\n"
+     "#if PA_BUILDFLAG(IS_APPLE)\n"),
+
+    # Emptying part of a V8 reservation. Upstream maps fresh memory over it,
+    # which makes Haiku split the area in two. cut_area() takes the size that
+    # compute_area_page_commitment() returns in bytes for pages and multiplies
+    # it by the page size again: every page in use behind the hole committed
+    # 16 MB. One Wikipedia article took 2.8 GB that way, and then allocations
+    # failed in every process. MADV_FREE drops the pages at once on Haiku and
+    # they read back as zero, with the area left whole.
+    ("base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h",
+     "#if PA_BUILDFLAG(IS_APPLE)\n"
+     "  fd = VM_MAKE_TAG(static_cast<int>(page_tag));\n"
+     "#endif\n"
+     "\n"
+     "  // https://pubs.opengroup.org/onlinepubs/9699919799/functions/mmap.html: \"If\n",
+     "#if PA_BUILDFLAG(IS_APPLE)\n"
+     "  fd = VM_MAKE_TAG(static_cast<int>(page_tag));\n"
+     "#endif\n"
+     "\n"
+     "#if defined(__HAIKU__)\n"
+     "  // RCH commitment: mapping over the range would split the area, and the\n"
+     "  // kernel then commits 16 MB for each page in use behind it.\n"
+     "  if (madvise(reinterpret_cast<void*>(address), length, MADV_FREE) == 0 &&\n"
+     "      mprotect(reinterpret_cast<void*>(address), length, PROT_NONE) == 0) {\n"
+     "    return true;\n"
+     "  }\n"
+     "#endif\n"
+     "\n"
+     "  // https://pubs.opengroup.org/onlinepubs/9699919799/functions/mmap.html: \"If\n"),
+
+    # MADV_DONTNEED does nothing on Haiku kernels before 2026-12-10, so memory
+    # the allocator gave up stayed in use. MADV_FREE frees it on all of them.
+    ("base/allocator/partition_allocator/src/partition_alloc/page_allocator_internals_posix.h",
+     "  PA_PCHECK(0 == madvise(ptr, length, MADV_DONTNEED));\n"
+     "#endif  // PA_BUILDFLAG(IS_APPLE)\n",
+     "#if defined(__HAIKU__)  // RCH commitment\n"
+     "  PA_PCHECK(0 == madvise(ptr, length, MADV_FREE));\n"
+     "#else\n"
+     "  PA_PCHECK(0 == madvise(ptr, length, MADV_DONTNEED));\n"
+     "#endif\n"
+     "#endif  // PA_BUILDFLAG(IS_APPLE)\n"),
+
     ("base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/rand_util_posix.cc",
      "#include <fcntl.h>\n"
      "#include <sys/syscall.h>\n",

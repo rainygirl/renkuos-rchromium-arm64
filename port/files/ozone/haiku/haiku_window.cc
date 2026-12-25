@@ -417,6 +417,20 @@ void HaikuWindow::OnToolbarNewWindow() {
   }
 }
 
+void HaikuWindow::ShowImageMenu(const gfx::Point& where,
+                                base::OnceClosure save) {
+  if (window_) {
+    save_image_callback_ = std::move(save);
+    window_->ShowImageMenuWindow(where.x(), where.y());
+  }
+}
+
+void HaikuWindow::OnSaveImage() {
+  if (save_image_callback_) {
+    std::move(save_image_callback_).Run();
+  }
+}
+
 void HaikuWindow::OnToolbarExtensionAction(std::string id,
                                            const gfx::Rect& anchor) {
   if (HaikuToolbarObserver* obs = GetHaikuToolbarObserver(widget_)) {
@@ -490,6 +504,15 @@ void HaikuToolbarSetAddress(gfx::AcceleratedWidget widget,
   auto it = ToolbarWindowMap().find(widget);
   if (it != ToolbarWindowMap().end()) {
     it->second->SetToolbarAddress(url);
+  }
+}
+
+void HaikuShowImageMenu(gfx::AcceleratedWidget widget,
+                        const gfx::Point& where,
+                        base::OnceClosure save) {
+  auto it = ToolbarWindowMap().find(widget);
+  if (it != ToolbarWindowMap().end()) {
+    it->second->ShowImageMenu(where, std::move(save));
   }
 }
 

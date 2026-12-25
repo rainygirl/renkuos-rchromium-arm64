@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 
+#include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -157,6 +158,8 @@ class HaikuWindow : public PlatformWindow {
   void OnToolbarNavigateToURL(std::string text);
   void OnToolbarInstall();
   void OnToolbarNewWindow();
+  void ShowImageMenu(const gfx::Point& where, base::OnceClosure save);
+  void OnSaveImage();
   void OnToolbarExtensionAction(std::string id, const gfx::Rect& anchor);
   void SetToolbarAddress(const std::string& url);
   void SetToolbarTitle(const std::string& title);
@@ -199,6 +202,8 @@ class HaikuWindow : public PlatformWindow {
   bool has_capture_ = false;
   std::optional<gfx::Rect> restored_bounds_;
   PlatformWindowState window_state_ = PlatformWindowState::kUnknown;
+
+  base::OnceClosure save_image_callback_;
 
   base::WeakPtrFactory<HaikuWindow> weak_ptr_factory_{this};
 };

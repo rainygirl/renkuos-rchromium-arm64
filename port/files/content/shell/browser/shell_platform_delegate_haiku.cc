@@ -54,6 +54,7 @@
 #include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "content/shell/browser/shell.h"
+#include "content/shell/browser/shell_address_input.h"
 #include "content/shell/browser/extensions/shell_extensions.h"
 #include "content/shell/browser/shell_platform_data_aura.h"
 #include "ui/aura/env.h"
@@ -614,14 +615,7 @@ class ShellToolbarObserver final : public ui::HaikuToolbarObserver {
   }
 
   void OnNavigateToURL(const std::string& text) override {
-    if (text.empty()) {
-      return;
-    }
-    GURL url(text);
-    // A bare "example.com" has no scheme and parses as invalid; retry as https.
-    if (!url.is_valid() || !url.has_scheme()) {
-      url = GURL("https://" + text);
-    }
+    const GURL url = AddressInputToURL(text);
     if (url.is_valid()) {
       shell_->LoadURL(url);
     }
