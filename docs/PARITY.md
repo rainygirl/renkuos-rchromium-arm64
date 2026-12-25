@@ -30,6 +30,7 @@ Checked 2026-12-14 against the port scripts of both trees.
 | Mouse wheel and two-finger scrolling | yes | yes | |
 | User agent names Chromium on Haiku | yes (`port-shell-user-agent.py`) | yes | |
 | `--user-agent=` honoured | not needed | yes (`port-shell-ua-switch.py`) | 114 needs it because Slack refuses Chrome < 138; 154 is new enough. |
+| `chrome.loadTimes()`, `chrome.csi()`, `chrome.app` (Google sign-in) | yes (`port-shell-chrome-object.py`) | yes (`port-shell-chrome-object.py`) | Without all three Google's sign-in refuses the browser ("This browser or app may not be secure"), whatever the user agent says. Built 2026-12-25 as -38 (arm64), -29 (x86_64), -35 (x86); not published. |
 | WebHID service for Haiku (x.com sign-in) | yes (`port-hid-haiku.py`) | yes (`port-hid-haiku.py`) | |
 | Extensions (Manifest V3, toolbar buttons) | yes | yes | |
 | `chrome.cookies` for extensions | yes | yes, in the source (5943233); ran on the VAIO P 2026-12-14, published in -26 | 114 has no cookie partition keys and one INSERTED change cause; follows Chrome 114's own cookies_api.cc. |
