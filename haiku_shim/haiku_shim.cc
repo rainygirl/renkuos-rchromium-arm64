@@ -17,8 +17,10 @@
 #include <Alert.h>
 #include <Application.h>
 #include <Button.h>
+#include <Clipboard.h>
 #include <Entry.h>
 #include <ListView.h>
+#include <Looper.h>
 #include <Mime.h>
 #include <Roster.h>
 #include <Node.h>
@@ -56,6 +58,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -276,11 +279,34 @@ class ShimView : public BView {
   }
 
   void KeyDown(const char* bytes, int32 numBytes) {
+    char raw[2];
+    ShortcutKey(&bytes, &numBytes, raw);
     delegate_->OnKey(true, bytes, numBytes, modifiers());
   }
 
   void KeyUp(const char* bytes, int32 numBytes) {
+    char raw[2];
+    ShortcutKey(&bytes, &numBytes, raw);
     delegate_->OnKey(false, bytes, numBytes, modifiers());
+  }
+
+  // With Control held the keymap hands over a control character (Control+C
+  // is 0x03), which names no key, so Chromium saw no key at all. For
+  // Control and Command the key goes over as its unmodified character
+  // ("raw_char"), which is what Chromium makes the key code from.
+  void ShortcutKey(const char** bytes, int32* numBytes, char raw[2]) {
+    if ((modifiers() & (B_COMMAND_KEY | B_CONTROL_KEY)) == 0)
+      return;
+    BMessage* message = Window() != NULL ? Window()->CurrentMessage() : NULL;
+    int32 raw_char = 0;
+    if (message == NULL ||
+        message->FindInt32("raw_char", &raw_char) != B_OK ||
+        raw_char <= 0 || raw_char >= 0x80)
+      return;
+    raw[0] = static_cast<char>(raw_char);
+    raw[1] = '\0';
+    *bytes = raw;
+    *numBytes = 1;
   }
 
   void FrameResized(float width, float height) {
@@ -316,6 +342,7 @@ const uint32 kMsgAddressEdited = 'rchE';
 const uint32 kMsgSuggestionPicked = 'rchP';
 const uint32 kMsgSaveImage = 'rchW';
 const uint32 kMsgDefaultBrowser = 'rchY';
+const uint32 kMsgFocusAddress = 'rchU';
 
 // Haiku scales its UI by the default font size, 12 pt being 1x (RENKU's
 // Retina mode sets 24 pt). The toolbar follows it, or at 2x its 30-pixel
@@ -1593,6 +1620,11 @@ class BrowserChromeView : public BView, public BookmarkOpener {
       case kMsgReloadStop:
         delegate_->OnReloadOrStop();
         return;
+      case kMsgFocusAddress:
+        // Command+L: the address, selected, ready to be typed over.
+        address_->MakeFocus(true);
+        address_->TextView()->SelectAll();
+        return;
       case kMsgGo:
         suggestions_->Hide();
         delegate_->OnNavigateToURL(
@@ -1940,6 +1972,14 @@ class ShimWindow : public BWindow, public NativeWindow {
       // tabs. The window sees these before the page does.
       AddShortcut('N', B_COMMAND_KEY, new BMessage(kMsgNewWindow));
       AddShortcut('T', B_COMMAND_KEY, new BMessage(kMsgNewWindow));
+      // As in WebPositive. In the address field BWindow gives Command+arrow
+      // to the field (start and end of the line) before any shortcut.
+      AddShortcut(B_LEFT_ARROW, B_COMMAND_KEY, new BMessage(kMsgBack),
+                  chrome_);
+      AddShortcut(B_RIGHT_ARROW, B_COMMAND_KEY, new BMessage(kMsgForward),
+                  chrome_);
+      AddShortcut('L', B_COMMAND_KEY, new BMessage(kMsgFocusAddress),
+                  chrome_);
     }
     view_ = new ShimView(content, delegate);
     AddChild(view_);
@@ -1972,6 +2012,41 @@ class ShimWindow : public BWindow, public NativeWindow {
       return;
     }
     BWindow::MessageReceived(message);
+  }
+
+  // BWindow eats every key pressed with Command: it runs the shortcut, or
+  // drops the key when there is none. In the page that left Command+C, V, X,
+  // A and Z doing nothing -- the default B_COPY and friends went to this
+  // view, which has no text of its own -- so the page gets those keys as they
+  // are, and Chromium reads Command as Control. Command+Q, the window's own
+  // shortcuts (W, N, T, L, the arrows) and the system's Control+Command ones
+  // stay with the window.
+  void DispatchMessage(BMessage* message, BHandler* target) {
+    if (message->what == B_KEY_DOWN && target == view_ && view_->IsFocus() &&
+        IsPageShortcut(message)) {
+      view_->MessageReceived(message);
+      return;
+    }
+    BWindow::DispatchMessage(message, target);
+  }
+
+  bool IsPageShortcut(BMessage* message) {
+    int32 mods = 0;
+    const char* bytes = NULL;
+    if (message->FindInt32("modifiers", &mods) != B_OK ||
+        (mods & B_COMMAND_KEY) == 0 || (mods & B_CONTROL_KEY) != 0 ||
+        message->FindString("bytes", &bytes) != B_OK || bytes == NULL ||
+        bytes[0] == '\0')
+      return false;
+    const uint32 key = static_cast<uint8>(bytes[0]);
+    if (key == 'q' || key == 'Q' || key == B_ESCAPE || key == B_TAB)
+      return false;
+    switch (key) {
+      case 'x': case 'X': case 'c': case 'C':
+      case 'v': case 'V': case 'a': case 'A':
+        return true;  // BWindow's own B_CUT, B_COPY, B_PASTE, B_SELECT_ALL
+    }
+    return !HasShortcut(key, mods);
   }
 
   void FrameMoved(BPoint origin) {
@@ -2826,6 +2901,114 @@ extern "C" void HaikuShimSetOpenURLHandler(OpenURLHandler handler) {
 
 extern "C" void HaikuShimShowInTracker(const char* path) {
   ShowInTracker(path);
+}
+
+// ------------------------------------------------------------------ clipboard
+
+namespace {
+
+// Hears B_CLIPBOARD_CHANGED from the registrar, on a looper of its own: the
+// application's looper is not ours to extend.
+class ClipboardWatcher : public BLooper {
+ public:
+  explicit ClipboardWatcher(ClipboardChangedHandler handler)
+      : BLooper("rchromium clipboard"), handler_(handler) {}
+
+  void MessageReceived(BMessage* message) {
+    if (message->what == B_CLIPBOARD_CHANGED) {
+      handler_();
+      return;
+    }
+    BLooper::MessageReceived(message);
+  }
+
+ private:
+  ClipboardChangedHandler handler_;
+};
+
+}  // namespace
+
+extern "C" void HaikuShimClipboardWatch(ClipboardChangedHandler handler) {
+  static ClipboardWatcher* watcher = NULL;
+  if (watcher != NULL || handler == NULL || be_clipboard == NULL)
+    return;
+  watcher = new ClipboardWatcher(handler);
+  watcher->Run();
+  be_clipboard->StartWatching(BMessenger(watcher));
+}
+
+extern "C" unsigned int HaikuShimClipboardWrite(int count,
+                                                const char* const* types,
+                                                const void* const* data,
+                                                const size_t* sizes) {
+  if (be_clipboard == NULL || !be_clipboard->Lock())
+    return 0;
+  be_clipboard->Clear();
+  BMessage* clip = be_clipboard->Data();
+  if (clip != NULL) {
+    for (int i = 0; i < count; i++) {
+      clip->AddData(types[i], B_MIME_TYPE, data[i],
+                    static_cast<ssize_t>(sizes[i]));
+    }
+  }
+  unsigned int written = 0;
+  if (be_clipboard->Commit() == B_OK)
+    written = be_clipboard->LocalCount();
+  be_clipboard->Unlock();
+  return written;
+}
+
+extern "C" unsigned int HaikuShimClipboardCount() {
+  return be_clipboard != NULL ? be_clipboard->SystemCount() : 0;
+}
+
+extern "C" void* HaikuShimClipboardRead(const char* type, size_t* size) {
+  *size = 0;
+  if (be_clipboard == NULL || !be_clipboard->Lock())
+    return NULL;
+  void* copy = NULL;
+  const void* data = NULL;
+  ssize_t length = 0;
+  BMessage* clip = be_clipboard->Data();
+  if (clip != NULL &&
+      clip->FindData(type, B_MIME_TYPE, &data, &length) == B_OK &&
+      data != NULL && length >= 0) {
+    copy = malloc(length > 0 ? length : 1);
+    if (copy != NULL) {
+      memcpy(copy, data, length);
+      *size = static_cast<size_t>(length);
+    }
+  }
+  be_clipboard->Unlock();
+  return copy;
+}
+
+extern "C" char* HaikuShimClipboardTypes(size_t* size) {
+  *size = 0;
+  if (be_clipboard == NULL || !be_clipboard->Lock())
+    return NULL;
+  std::string list;
+  BMessage* clip = be_clipboard->Data();
+  if (clip != NULL) {
+    char* name = NULL;
+    type_code type = 0;
+    for (int32 i = 0; clip->GetInfo(B_MIME_TYPE, i, &name, &type) == B_OK;
+         i++) {
+      if (name != NULL && name[0] != '\0') {
+        list += name;
+        list += '\0';
+      }
+    }
+  }
+  be_clipboard->Unlock();
+  if (list.empty())
+    return NULL;
+  char* out = static_cast<char*>(malloc(list.size()));
+  if (out != NULL) {
+    memcpy(out, list.data(), list.size());
+    *size = list.size();
+  }
+  return out;
 }
 
 extern "C" void HaikuShimEnsureApp() {

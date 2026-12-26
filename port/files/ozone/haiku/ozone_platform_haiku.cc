@@ -13,6 +13,7 @@
 #include "ui/ozone/common/bitmap_cursor_factory.h"
 #include "ui/ozone/common/stub_overlay_manager.h"
 #include "ui/ozone/platform/haiku/haiku_app.h"
+#include "ui/ozone/platform/haiku/haiku_clipboard.h"
 #include "ui/ozone/platform/haiku/haiku_input_method.h"
 #include "ui/ozone/platform/haiku/haiku_screen.h"
 #include "ui/ozone/platform/haiku/haiku_surface_factory.h"
@@ -84,6 +85,14 @@ class OzonePlatformHaiku : public OzonePlatform {
     return std::make_unique<HaikuScreen>(window_manager_.get());
   }
   void InitScreen(PlatformScreen* screen) override {}
+  // be_clipboard. Asked for once, on the UI thread, after InitializeUI()
+  // started the BApplication that be_clipboard needs.
+  PlatformClipboard* GetPlatformClipboard() override {
+    if (!clipboard_) {
+      clipboard_ = std::make_unique<HaikuClipboard>();
+    }
+    return clipboard_.get();
+  }
   std::unique_ptr<InputMethod> CreateInputMethod(
       ImeKeyEventDispatcher* ime_key_event_dispatcher,
       gfx::AcceleratedWidget widget) override {
@@ -132,6 +141,7 @@ class OzonePlatformHaiku : public OzonePlatform {
   std::unique_ptr<InputController> input_controller_;
   std::unique_ptr<GpuPlatformSupportHost> gpu_platform_support_host_;
   std::unique_ptr<OverlayManagerOzone> overlay_manager_;
+  std::unique_ptr<HaikuClipboard> clipboard_;
 };
 
 }  // namespace

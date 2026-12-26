@@ -21,6 +21,8 @@
 // header is all the two sides share: plain virtual interfaces, which both
 // compilers lay out identically, and no RTTI or exceptions across the line.
 
+#include <stddef.h>
+
 class BBitmap;
 
 namespace haiku_shim {
@@ -257,6 +259,28 @@ void HaikuShimNotifyOutOfMemory(const char* page);
 // came before a handler was set go to it as it is set.
 typedef void (*OpenURLHandler)(const char* url_or_path);
 void HaikuShimSetOpenURLHandler(OpenURLHandler handler);
+
+// The system clipboard (be_clipboard), for Chromium's PlatformClipboard. Call
+// after HaikuShimEnsureApp(). Buffers handed back are malloc()ed; the caller
+// free()s them.
+//
+// `handler` runs on a looper thread of the shim's whenever the clipboard
+// changes, whoever changed it. Only the first call starts watching.
+typedef void (*ClipboardChangedHandler)();
+void HaikuShimClipboardWatch(ClipboardChangedHandler handler);
+// Replaces the clipboard with `count` entries of MIME type `types[i]`. Returns
+// the clipboard's count after the change, 0 if it failed;
+// HaikuShimClipboardCount() stays that number while the data is still ours.
+unsigned int HaikuShimClipboardWrite(int count,
+                                     const char* const* types,
+                                     const void* const* data,
+                                     const size_t* sizes);
+unsigned int HaikuShimClipboardCount();
+// A copy of the entry of MIME type `type`, or null when there is none.
+void* HaikuShimClipboardRead(const char* type, size_t* size);
+// The MIME types on the clipboard, `size` bytes, each ended by a NUL; null
+// when the clipboard is empty.
+char* HaikuShimClipboardTypes(size_t* size);
 
 }  // extern "C"
 

@@ -37,14 +37,13 @@ int EventFlagsFromModifiers(unsigned int mods) {
   if (mods & B_SHIFT_KEY) {
     flags |= EF_SHIFT_DOWN;
   }
-  if (mods & B_CONTROL_KEY) {
+  // Haiku's Command key sits where Alt does on a PC keyboard and is the
+  // shortcut key, where Linux and Windows use Control: Command+C copies.
+  // Chromium's editing commands and shortcuts are bound to Control, so
+  // Command reads as Control, as in the 114 port. (Mapped to Alt, Command+C,
+  // V, X, A and Z did nothing in a page.)
+  if (mods & (B_CONTROL_KEY | B_COMMAND_KEY)) {
     flags |= EF_CONTROL_DOWN;
-  }
-  // Haiku's Command key sits where Alt does on a PC keyboard and is what
-  // users press for shortcuts, so it maps to Control's role in Chromium
-  // only on menus; here it stays Alt, matching what the key produces.
-  if (mods & B_COMMAND_KEY) {
-    flags |= EF_ALT_DOWN;
   }
   if (mods & B_OPTION_KEY) {
     flags |= EF_ALTGR_DOWN;
@@ -263,12 +262,18 @@ void HaikuEventBridge::OnKey(bool pressed,
   // email address or a password could not be typed. Chromium wants the
   // US-layout code and key code that would have produced the character, and
   // Haiku has already applied the keymap, so map back through that layout.
-  // Skipped while a shortcut modifier is held: Alt+C must not also type a "c".
-  const char32_t character =
-      (flags & (EF_CONTROL_DOWN | EF_ALT_DOWN | EF_COMMAND_DOWN)) != 0
-          ? 0
-          : CharacterFromBytes(bytes, num_bytes);
-  if (character != 0) {
+  // Skipped while a shortcut modifier is held: Command+C must not also type a
+  // "c". The shim sends such a key as its unmodified character, which still
+  // names the key: Command+- is VKEY_OEM_MINUS.
+  const bool shortcut =
+      (flags & (EF_CONTROL_DOWN | EF_ALT_DOWN | EF_COMMAND_DOWN)) != 0;
+  const char32_t character = CharacterFromBytes(bytes, num_bytes);
+  if (shortcut) {
+    if (code == VKEY_UNKNOWN && character != 0) {
+      code = DomCodeToUsLayoutNonLocatedKeyboardCode(
+          UsLayoutDomKeyToDomCode(DomKey::FromCharacter(character)));
+    }
+  } else if (character != 0) {
     dom_key = DomKey::FromCharacter(character);
     dom_code = UsLayoutDomKeyToDomCode(dom_key);
     if (code == VKEY_UNKNOWN) {

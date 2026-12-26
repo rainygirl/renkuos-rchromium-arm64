@@ -10,6 +10,8 @@ source_set("haiku") {
     "client_native_pixmap_factory_haiku.h",
     "haiku_app.cc",
     "haiku_app.h",
+    "haiku_clipboard.cc",
+    "haiku_clipboard.h",
     "haiku_screen.cc",
     "haiku_screen.h",
     "haiku_surface_factory.cc",
