@@ -27,6 +27,10 @@
 # SYS:PACKAGE attributes of an installed rchromium_x86 on a dozen files, and
 # a font with the launcher's type, signature and icon.
 #
+# "Open in R Chromium" (apps/RChromium/Open in R Chromium, packaging/opener/),
+# when the package has it, gets the ELF application type, its own signature
+# (application/x-vnd.rainygirl-RChromium-open) and the launcher's icon.
+#
 # rchromium_x86 (renkuos-rchromium-x86, 32-bit x86) is laid out differently:
 # its launcher is apps/RChromium/rchromium.sh, which gets those three, and
 # apps/RChromium/R Chromium is the browser itself, which keeps its icon and
@@ -79,13 +83,18 @@ fi
 for m in "$@"; do
 	dest=${m%%=*}; src=${m#*=}
 	[ -f "$src" ] || { echo "$src: no such file" >&2; exit 1; }
+	# a file written over keeps its mode; a new one is 755, or 644 under
+	# documentation/
 	if [ -e "$W/x/$dest" ]; then
 		cat "$src" > "$W/x/$dest"
 	else
 		mkdir -p "$(dirname "$W/x/$dest")"
 		cp "$src" "$W/x/$dest"
+		case $dest in
+		documentation/*) chmod 644 "$W/x/$dest" ;;
+		*) chmod 755 "$W/x/$dest" ;;
+		esac
 	fi
-	chmod 755 "$W/x/$dest"
 done
 
 drop_attributes
@@ -103,6 +112,16 @@ if [ -n "$B" ]; then
 	"$ADDATTR" -t mime BEOS:TYPE application/x-vnd.Be-elfexecutable "$B"
 	"$ADDATTR" -t mime BEOS:APP_SIG application/x-vnd.rchromium-native "$B"
 	"$ADDATTR" -f "$A/rchromium.hvif" -c VICN BEOS:ICON "$B"
+fi
+# "Open in R Chromium" (packaging/opener/), when the package has it: an
+# application of its own, the preferred application of text/html while R
+# Chromium is the default browser.
+O="$A/Open in R Chromium"
+if [ -f "$O" ]; then
+	"$ADDATTR" -t mime BEOS:TYPE application/x-vnd.Be-elfexecutable "$O"
+	"$ADDATTR" -t mime BEOS:APP_SIG application/x-vnd.rainygirl-RChromium-open "$O"
+	"$ADDATTR" -f "$A/rchromium.hvif" -c VICN BEOS:ICON "$O"
+	expect=$((expect + 3))
 fi
 
 info=$W/x/.PackageInfo
@@ -125,8 +144,8 @@ z=${HPKG_COMPRESSION:-$z}
 NEW=$OUT/$name-$new_ver-$arch.hpkg
 rm -f "$NEW"
 (cd "$W/x" && "$PKG" create -q -z $z -9 -i "$W/PackageInfo" "$NEW")
-# the launcher's three attributes (and rchromium_x86's binary's three) and
-# nothing else
+# the launcher's three attributes (and rchromium_x86's binary's three, and
+# the opener's three) and nothing else
 attrs=$("$PKG" list -a "$NEW" | grep -c '^ *<' || true)
 [ "$attrs" = $expect ] || { echo "$NEW: $attrs file attributes, $expect expected" >&2; "$PKG" list -a "$NEW" | grep -B1 '^ *<' >&2; exit 1; }
 echo "$NEW ($z)"

@@ -29,11 +29,17 @@ rm -f "$APP"/*.log
 cp "$HERE/assets/rchromium.hvif" "$APP/"
 
 # The launcher (packaging/rchromium-launcher.sh, the one the published
-# packages carry) and the update notice and low-memory warning it starts.
+# packages carry), the update notice and low-memory warning it starts, and
+# the default-browser switch with "Open in R Chromium" (packaging/opener/,
+# built here with the system's g++).
 cp "$HERE/packaging/rchromium-launcher.sh" "$APP/R Chromium"
 cp "$HERE/packaging/update-check.sh" "$APP/update-check.sh"
 cp "$HERE/packaging/memory-watch.sh" "$APP/memory-watch.sh"
-chmod 755 "$APP/update-check.sh" "$APP/memory-watch.sh"
+cp "$HERE/packaging/default-browser.sh" "$APP/default-browser.sh"
+sh "$HERE/packaging/opener/build.sh" g++ "" "$APP/Open in R Chromium"
+strip "$APP/Open in R Chromium"
+chmod 755 "$APP/update-check.sh" "$APP/memory-watch.sh" \
+	"$APP/default-browser.sh" "$APP/Open in R Chromium"
 chmod 755 "$APP/R Chromium" "$APP/content_shell"
 chmod -R a+rX "$APP"
 
@@ -42,6 +48,9 @@ addattr -f "$APP/rchromium.hvif" -c VICN BEOS:ICON "$APP/R Chromium"
 addattr -t mime BEOS:TYPE text/x-shellscript "$APP/R Chromium"
 addattr -t mime BEOS:APP_SIG application/x-vnd.rainygirl-RChromium "$APP/R Chromium"
 addattr -f "$APP/rchromium.hvif" -c VICN BEOS:ICON "$APP/content_shell"
+addattr -t mime BEOS:TYPE application/x-vnd.Be-elfexecutable "$APP/Open in R Chromium"
+addattr -t mime BEOS:APP_SIG application/x-vnd.rainygirl-RChromium-open "$APP/Open in R Chromium"
+addattr -f "$APP/rchromium.hvif" -c VICN BEOS:ICON "$APP/Open in R Chromium"
 
 ln -s "../apps/RChromium/R Chromium" "$STAGE/bin/rchromium"
 ln -s "../../../../apps/RChromium/R Chromium" \

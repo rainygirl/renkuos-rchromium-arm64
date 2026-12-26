@@ -627,6 +627,43 @@ void HaikuDownloadsUpdate(uint32_t id,
                                       shim_state);
 }
 
+namespace {
+
+struct OpenURLTarget {
+  base::Lock lock;
+  scoped_refptr<base::SingleThreadTaskRunner> task_runner GUARDED_BY(lock);
+  base::RepeatingCallback<void(const std::string&)> callback GUARDED_BY(lock);
+};
+
+OpenURLTarget& GetOpenURLTarget() {
+  static base::NoDestructor<OpenURLTarget> target;
+  return *target;
+}
+
+// Runs on the shim's application thread.
+void OnShimOpenURL(const char* url_or_path) {
+  OpenURLTarget& target = GetOpenURLTarget();
+  base::AutoLock guard(target.lock);
+  if (target.task_runner && target.callback && url_or_path != nullptr) {
+    target.task_runner->PostTask(
+        FROM_HERE,
+        base::BindOnce(target.callback, std::string(url_or_path)));
+  }
+}
+
+}  // namespace
+
+void HaikuSetOpenURLCallback(
+    base::RepeatingCallback<void(const std::string&)> callback) {
+  OpenURLTarget& target = GetOpenURLTarget();
+  {
+    base::AutoLock guard(target.lock);
+    target.task_runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+    target.callback = std::move(callback);
+  }
+  haiku_shim::HaikuShimSetOpenURLHandler(&OnShimOpenURL);
+}
+
 void HaikuNotifyOutOfMemory(const std::string& page) {
   haiku_shim::HaikuShimNotifyOutOfMemory(page.c_str());
 }

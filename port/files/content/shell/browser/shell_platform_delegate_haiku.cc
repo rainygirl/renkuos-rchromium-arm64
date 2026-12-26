@@ -55,6 +55,8 @@
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "content/shell/browser/shell.h"
 #include "content/shell/browser/shell_address_input.h"
+#include "content/shell/browser/shell_browser_context.h"
+#include "content/shell/browser/shell_content_browser_client.h"
 #include "content/shell/browser/extensions/shell_extensions.h"
 #include "content/shell/browser/shell_platform_data_aura.h"
 #include "ui/aura/env.h"
@@ -63,6 +65,7 @@
 #include "ui/aura/window_tree_host.h"
 #include "ui/aura/window_tree_host_observer.h"
 #include "ui/ozone/platform/haiku/haiku_toolbar_bridge.h"
+#include "net/base/filename_util.h"
 #include "url/gurl.h"
 
 namespace content {
@@ -788,11 +791,35 @@ struct ShellPlatformDelegate::PlatformData {
 ShellPlatformDelegate::ShellPlatformDelegate() = default;
 ShellPlatformDelegate::~ShellPlatformDelegate() = default;
 
+// An address or a file another application handed this browser (see
+// HaikuSetOpenURLCallback): a new window, in the profile every window here
+// shares, as Command+N opens one.
+static void OpenFromOtherApp(const std::string& text) {
+  GURL url;
+  if (!text.empty() && text[0] == '/') {
+    url = net::FilePathToFileURL(base::FilePath(text));
+  } else {
+    url = AddressInputToURL(text);
+  }
+  ShellContentBrowserClient* client = ShellContentBrowserClient::Get();
+  if (!url.is_valid() || client == nullptr ||
+      client->browser_context() == nullptr) {
+    return;
+  }
+  Shell::CreateNewWindow(client->browser_context(), url, nullptr, gfx::Size());
+}
+
 void ShellPlatformDelegate::Initialize(const gfx::Size& default_window_size) {
   platform_ = std::make_unique<PlatformData>();
   platform_->aura =
       std::make_unique<ShellPlatformDataAura>(default_window_size);
   platform_->discarder = ShellDiscarder::Create();
+  // Links and files from other applications open in a new window of this
+  // browser (R Chromium as the default browser). Not in an installed web
+  // app, whose windows have no toolbar to go elsewhere from.
+  if (!getenv("RCH_NO_TOOLBAR")) {
+    ui::HaikuSetOpenURLCallback(base::BindRepeating(&OpenFromOtherApp));
+  }
 }
 
 // A window no bigger than the screen from `origin` on: content_shell's

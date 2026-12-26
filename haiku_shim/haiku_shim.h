@@ -251,6 +251,13 @@ void HaikuShimShowInTracker(const char* path);
 // empty. At most one such alert is up at a time.
 void HaikuShimNotifyOutOfMemory(const char* page);
 
+// Links and files from other applications (B_ARGV_RECEIVED and
+// B_REFS_RECEIVED to the application): `handler` gets each address or file
+// path, on the application's thread, and opens it in a new window. Those that
+// came before a handler was set go to it as it is set.
+typedef void (*OpenURLHandler)(const char* url_or_path);
+void HaikuShimSetOpenURLHandler(OpenURLHandler handler);
+
 }  // extern "C"
 
 }  // namespace haiku_shim

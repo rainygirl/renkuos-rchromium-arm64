@@ -52,10 +52,18 @@
 #include <View.h>
 #include <Window.h>
 
+#include <image.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <unistd.h>
+
+// The command line, as libroot keeps it (BApplication reads these too).
+extern "C" {
+extern int __libc_argc;
+extern char** __libc_argv;
+}
 
 #include <algorithm>
 #include <atomic>
@@ -83,6 +91,9 @@ class ShimApplication : public BApplication {
  public:
   ShimApplication() : BApplication(kAppSignature) {}
   bool QuitRequested();
+  // Links and files from other applications; see OpenFromOtherApp().
+  void ArgvReceived(int32 argc, char** argv);
+  void RefsReceived(BMessage* message);
 };
 
 int32 AppThreadEntry(void*) {
@@ -304,6 +315,7 @@ const uint32 kMsgNewWindow = 'rchN';
 const uint32 kMsgAddressEdited = 'rchE';
 const uint32 kMsgSuggestionPicked = 'rchP';
 const uint32 kMsgSaveImage = 'rchW';
+const uint32 kMsgDefaultBrowser = 'rchY';
 
 // Haiku scales its UI by the default font size, 12 pt being 1x (RENKU's
 // Retina mode sets 24 pt). The toolbar follows it, or at 2x its 30-pixel
@@ -1163,6 +1175,7 @@ class AddressEscapeFilter : public BMessageFilter {
 };
 
 void ShowDownloadsWindow();
+void RunDefaultBrowserScript();
 
 // Pages worth keeping in the history: not about:blank, data: or the like.
 bool IsHistoryURL(const std::string& url) {
@@ -1624,6 +1637,9 @@ class BrowserChromeView : public BView, public BookmarkOpener {
       case kMsgShowDownloads:
         ShowDownloadsWindow();
         return;
+      case kMsgDefaultBrowser:
+        RunDefaultBrowserScript();
+        return;
       case kMsgInstall:
         if (delegate_ != NULL) {
           delegate_->OnInstall();
@@ -1779,6 +1795,9 @@ class BrowserChromeView : public BView, public BookmarkOpener {
                                 new BMessage(kMsgShowHistory)));
     menu->AddItem(new BMenuItem("Downloads" B_UTF8_ELLIPSIS,
                                 new BMessage(kMsgShowDownloads)));
+    menu->AddSeparatorItem();
+    menu->AddItem(new BMenuItem("Default browser" B_UTF8_ELLIPSIS,
+                                new BMessage(kMsgDefaultBrowser)));
     menu->SetTargetForItems(this);
     menu->SetAsyncAutoDestruct(true);
     const BRect frame = bookmarks_->ConvertToScreen(bookmarks_->Bounds());
@@ -2592,6 +2611,156 @@ bool ShimApplication::QuitRequested() {
   return false;
 }
 
+// Links and files from other applications. With R Chromium as the default
+// browser (packaging/default-browser.sh), Haiku starts the launcher with the
+// link; when this profile's browser already runs, the launcher hands the link
+// to it as a B_ARGV_RECEIVED message (`hey <team> _ARG ...`) and ends.
+// Tracker's "Open with" and drops on the icon arrive as B_REFS_RECEIVED. Each
+// address or file opens in a new window, through the handler content_shell
+// sets (HaikuShimSetOpenURLHandler); until it is set they wait here.
+OpenURLHandler g_open_url_handler = NULL;
+BLocker& OpenURLLock() {
+  static BLocker lock("open url");
+  return lock;
+}
+std::vector<std::string>& PendingURLs() {
+  static std::vector<std::string> pending;
+  return pending;
+}
+
+void OpenFromOtherApp(const std::string& text) {
+  OpenURLHandler handler = NULL;
+  {
+    BAutolock guard(OpenURLLock());
+    handler = g_open_url_handler;
+    if (handler == NULL) {
+      PendingURLs().push_back(text);
+      return;
+    }
+  }
+  handler(text.c_str());
+}
+
+// The addresses and files of a command line: every argument after the first
+// that is not a switch.
+std::vector<std::string> NonSwitchArgs(int32 argc, const char* const* argv) {
+  std::vector<std::string> args;
+  for (int32 i = 1; i < argc; i++) {
+    if (argv[i] != NULL && argv[i][0] != '\0' && argv[i][0] != '-')
+      args.push_back(argv[i]);
+  }
+  return args;
+}
+
+void ReplyOpened(BMessage* message) {
+  // The launcher waits for this answer: without it (an older browser, which
+  // ignores the message) it starts a browser of its own instead.
+  if (message == NULL || !message->IsSourceWaiting())
+    return;
+  BMessage reply(B_REPLY);
+  reply.AddBool("rchromium:opened", true);
+  message->SendReply(&reply);
+}
+
+bool g_startup_args_checked = false;
+
+void ShimApplication::ArgvReceived(int32 argc, char** argv) {
+  BMessage* message = CurrentMessage();
+  // BApplication posts the browser's own command line to itself at start;
+  // the browser opens that by itself.
+  if (message == NULL || !message->IsSourceRemote())
+    return;
+  const char* cwd = NULL;
+  if (message->FindString("cwd", &cwd) != B_OK)
+    cwd = NULL;
+  std::vector<std::string> items = NonSwitchArgs(argc, argv);
+  // The roster can also send a browser it has just started (through the
+  // launcher, which becomes the browser) the arguments it was started with.
+  // Those are on the command line already: open them once.
+  if (!g_startup_args_checked) {
+    g_startup_args_checked = true;
+    if (!items.empty() && items == NonSwitchArgs(__libc_argc, __libc_argv)) {
+      ReplyOpened(message);
+      return;
+    }
+  }
+  for (size_t i = 0; i < items.size(); i++) {
+    std::string item = items[i];
+    // A relative file name, from a shell somewhere else.
+    if (item[0] != '/' && item.find(':') == std::string::npos && cwd != NULL) {
+      BPath path(cwd, item.c_str());
+      if (path.InitCheck() == B_OK && BEntry(path.Path()).Exists())
+        item = path.Path();
+    }
+    OpenFromOtherApp(item);
+  }
+  ReplyOpened(message);
+}
+
+void ShimApplication::RefsReceived(BMessage* message) {
+  entry_ref ref;
+  for (int32 i = 0; message->FindRef("refs", i, &ref) == B_OK; i++) {
+    BPath path(&ref);
+    if (path.InitCheck() == B_OK)
+      OpenFromOtherApp(path.Path());
+  }
+  ReplyOpened(message);
+}
+
+int32 WaitForTeam(void* data) {
+  status_t result;
+  wait_for_thread(static_cast<thread_id>(reinterpret_cast<addr_t>(data)),
+                  &result);
+  return 0;
+}
+
+// "Default browser..." in the menu: default-browser.sh, next to the launcher
+// (one directory up from bin/R Chromium in the packages), shows what R
+// Chromium is and offers to make it the default web browser or to stop.
+void RunDefaultBrowserScript() {
+  BPath script;
+  image_info info;
+  int32 cookie = 0;
+  while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+    if (info.type != B_APP_IMAGE)
+      continue;
+    BPath dir;
+    if (BPath(info.name).GetParent(&dir) != B_OK)
+      break;
+    static const char* const kPlaces[] = {"default-browser.sh",
+                                          "../default-browser.sh"};
+    for (size_t i = 0; i < sizeof(kPlaces) / sizeof(kPlaces[0]); i++) {
+      BPath candidate(dir.Path(), kPlaces[i], true);
+      if (candidate.InitCheck() == B_OK && BEntry(candidate.Path()).Exists()) {
+        script = candidate;
+        break;
+      }
+    }
+    break;
+  }
+  if (script.InitCheck() != B_OK) {
+    BAlert* alert = new BAlert("Default browser",
+                               "default-browser.sh is missing from R "
+                               "Chromium's folder: reinstall the package.",
+                               "OK", NULL, NULL, B_WIDTH_AS_USUAL,
+                               B_STOP_ALERT);
+    alert->Go(NULL);
+    return;
+  }
+  const char* args[] = {"/bin/sh", script.Path(), "ask", NULL};
+  thread_id team = load_image(3, args, const_cast<const char**>(environ));
+  if (team < B_OK)
+    return;
+  resume_thread(team);
+  // Collect its exit status, so it does not linger as a dead child.
+  thread_id waiter = spawn_thread(WaitForTeam, "default browser",
+                                  B_LOW_PRIORITY,
+                                  reinterpret_cast<void*>(
+                                      static_cast<addr_t>(team)));
+  if (waiter >= B_OK)
+    resume_thread(waiter);
+}
+
 // Out of memory. One alert at a time: a page that keeps running out would
 // otherwise stack them up.
 std::atomic<int32> g_oom_alert_up(0);
@@ -2641,6 +2810,18 @@ extern "C" void HaikuShimDownloadUpdate(unsigned int id,
   message.AddInt64("speed", bytes_per_second);
   message.AddInt32("state", state);
   g_downloads_window->PostMessage(&message);
+}
+
+extern "C" void HaikuShimSetOpenURLHandler(OpenURLHandler handler) {
+  std::vector<std::string> pending;
+  {
+    BAutolock guard(OpenURLLock());
+    g_open_url_handler = handler;
+    if (handler != NULL)
+      pending.swap(PendingURLs());
+  }
+  for (size_t i = 0; i < pending.size(); i++)
+    handler(pending[i].c_str());
 }
 
 extern "C" void HaikuShimShowInTracker(const char* path) {

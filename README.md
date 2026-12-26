@@ -120,11 +120,33 @@ rchromium https://news.naver.com
   It stays pressed in (gold) on a bookmarked page; press it again to remove
   the bookmark.
 - **Menu** -- opens a searchable bookmarks window; double-click an entry to
-  open it.
+  open it. **Default browser...** is there too (below).
 - **Downloads** -- files are saved to `~/Downloads` (an existing name gets
   ` (1)`). A Downloads window shows each one's progress, speed and time left,
   with Cancel, Show in folder and Clear finished; when a download completes,
   the folder opens in Tracker.
+
+### Default browser
+
+R Chromium never makes itself the default browser. To have links you open in
+other applications (Mail, Terminal's `open https://...`, R oca, a link in a
+document) and HTML files open in R Chromium, choose **Menu -> Default
+browser...** and **Make default**, or run `rchromium --default-browser on`.
+Choose it again and **Stop using R Chromium** (or run
+`rchromium --default-browser off`) to give them back: to the application that
+had them before, or to WebPositive. `rchromium --default-browser status`
+prints `on` or `off`.
+
+It sets the preferred application of `application/x-vnd.Be.URL.http`,
+`application/x-vnd.Be.URL.https` and `text/html` to R Chromium, the way
+FileTypes would: links go to the launcher
+(`application/x-vnd.rainygirl-RChromium`), HTML files to **Open in R
+Chromium** next to it (`application/x-vnd.rainygirl-RChromium-open`), a small
+application that takes the files Tracker and `open` send and hands them to
+the launcher. It keeps
+the ones it replaced in `~/config/settings/rchromium/default-browser`. When R
+Chromium is already running, a link opens in a new window of it; otherwise
+it starts with the link.
 
 ### Update notice
 

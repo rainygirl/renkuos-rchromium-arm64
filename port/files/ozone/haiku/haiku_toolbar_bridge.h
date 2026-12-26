@@ -126,6 +126,12 @@ void HaikuDownloadsSetCancelCallback(
 // HaikuShimNotifyOutOfMemory). `page` is its title or host, or empty.
 void HaikuNotifyOutOfMemory(const std::string& page);
 
+// Links and files other applications hand the browser (see
+// HaikuShimSetOpenURLHandler): `callback` runs on the thread that set it with
+// each address or absolute file path.
+void HaikuSetOpenURLCallback(
+    base::RepeatingCallback<void(const std::string&)> callback);
+
 // Called by HaikuWindow (on the UI thread) to reach the registered observer.
 // Returns null if none is registered for the widget.
 HaikuToolbarObserver* GetHaikuToolbarObserver(gfx::AcceleratedWidget widget);

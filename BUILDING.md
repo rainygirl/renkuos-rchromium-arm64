@@ -246,7 +246,16 @@ survived this round trip.
 **The launcher.** `apps/RChromium/R Chromium` in both packages is
 `packaging/rchromium-launcher.sh`, with `packaging/update-check.sh` (the
 update notice), `packaging/memory-watch.sh` (the low-memory warning) and
-`packaging/clean-profile.sh` (the cache cleaner) next to it; see README.md. To ship a change to only these files,
+`packaging/clean-profile.sh` (the cache cleaner) next to it; see README.md.
+From -39 (x86_64 -30) `packaging/default-browser.sh` (README "Default
+browser") and `Open in R Chromium` go there too. The latter is a small
+BApplication (`packaging/opener/open-in-rchromium.cpp`), the preferred
+application of `text/html` while R Chromium is the default browser: Tracker
+and `open` hand a file to an application as a `B_REFS_RECEIVED` message,
+which the launcher, a shell script, cannot receive, so it passes the paths on
+to the launcher. Build it with Haiku's gcc for each architecture:
+`sh packaging/opener/build.sh <cross g++> <sysroot> <out>` (strip it; arm64
+gets 4 KB pages as the shim does). To ship a change to only these files,
 make the next revision from the published package instead of rebuilding:
 
 ```sh
@@ -255,14 +264,19 @@ PACKAGE_TOOL=<package> packaging/replace-in-hpkg.sh \
     "apps/RChromium/R Chromium=packaging/rchromium-launcher.sh" \
     "apps/RChromium/update-check.sh=packaging/update-check.sh" \
     "apps/RChromium/memory-watch.sh=packaging/memory-watch.sh" \
-    "apps/RChromium/clean-profile.sh=packaging/clean-profile.sh"
+    "apps/RChromium/clean-profile.sh=packaging/clean-profile.sh" \
+    "apps/RChromium/default-browser.sh=packaging/default-browser.sh" \
+    "apps/RChromium/Open in R Chromium=<built opener>"
 ```
 
 A rebuilt binary goes in the same way:
 `"apps/RChromium/bin/R Chromium=<content_shell>"` (arm64 as linked, x86_64
 through `llvm-strip`, as the published packages have them); the shim in
 `lib/` stays unless `haiku_shim/` changed. -35 (arm64) and -26 (x86_64) were
-made like this from -34 and -25, in about a minute each.
+made like this from -34 and -25, in about a minute each; -39 and -30 from
+-38 and -29 with a rebuilt binary and shim (the shim takes the links a
+running browser is sent, see `HaikuShimSetOpenURLHandler`), in an
+incremental build of under a minute each.
 
 It drops every file attribute of the old package and sets the launcher's
 again -- `BEOS:TYPE` text/x-shellscript, `BEOS:APP_SIG`
@@ -273,7 +287,11 @@ renkuos-rchromium-x86's `rchromium_x86`, whose launcher is
 `apps/RChromium/rchromium.sh` and whose `apps/RChromium/R Chromium` is the
 browser binary, the launcher gets those three and the binary keeps its icon,
 its own signature (`application/x-vnd.rchromium-native`) and the ELF
-application type: six in all. arm64
+application type: six in all. `Open in R Chromium`, when the package has
+it, gets the ELF application type, its own signature
+(`application/x-vnd.rainygirl-RChromium-open`) and the icon: three more. A
+file written over keeps its mode; a new file gets 755, or 644 under
+`documentation/`. arm64
 packages come out zlib; others keep the old package's compression unless
 `HPKG_COMPRESSION=zlib|zstd` says otherwise (the published arm64 -33 and -35
 are zstd, against the zlib rule above, and install; x86_64 -24 is zlib).

@@ -119,11 +119,32 @@ rchromium https://news.naver.com
   ブックマーク済みのページでは押された状態 (金色) になり、もう一度押すと
   ブックマークを外します。
 - **メニュー** -- 検索可能なブックマークウィンドウを開きます。項目を
-  ダブルクリックすると開きます。
+  ダブルクリックすると開きます。**Default browser...** もここにあります (下記)。
 - **ダウンロード** -- ファイルは `~/Downloads` に保存されます (同名があれば
   ` (1)` が付きます)。Downloads ウィンドウに進捗、速度、残り時間が表示され、
   Cancel、Show in folder、Clear finished があります。完了すると Tracker で
   そのフォルダが開きます。
+
+### 既定のブラウザ
+
+R Chromium が自分から既定のブラウザになることはありません。ほかのアプリ
+(メール、Terminal の `open https://...`、R oca、文書の中のリンク) で開く
+リンクと HTML ファイルを R Chromium で開くには、**メニュー -> Default
+browser...** で **Make default** を選ぶか、`rchromium --default-browser on`
+を実行します。もう一度開いて **Stop using R Chromium** を選ぶと
+(または `rchromium --default-browser off`)、もとのアプリに、記録がなければ
+WebPositive に戻します。`rchromium --default-browser status` は `on` か
+`off` を表示します。
+
+`application/x-vnd.Be.URL.http`、`application/x-vnd.Be.URL.https`、
+`text/html` の優先アプリケーションを R Chromium にし (FileTypes で変えるのと
+同じです)、リンクはランチャー (`application/x-vnd.rainygirl-RChromium`)、HTML
+ファイルはその隣の **Open in R Chromium**
+(`application/x-vnd.rainygirl-RChromium-open`) が受け取ります。Open in R
+Chromium は Tracker や `open` が送るファイルをランチャーに渡す小さなアプリです。
+もとのアプリは `~/config/settings/rchromium/default-browser` に
+記録します。R Chromium がすでに動いていればリンクはその新しいウィンドウで
+開き、動いていなければリンクを開いて起動します。
 
 ### 更新のお知らせ
 
