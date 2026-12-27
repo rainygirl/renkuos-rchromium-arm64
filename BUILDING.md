@@ -493,6 +493,15 @@ past twice the cap. It refuses while any R Chromium process runs: Haiku's
 `ps` cuts command lines at 64 characters, too short to tell which profile a
 browser has open.
 
+## Passkeys
+
+`port/port-shell-passkeys.py` gives content_shell a WebAuthn platform
+authenticator (`port/files/content/shell/browser/haiku_passkeys.cc`): keys in
+the Haiku KeyStore (keyring "R Chromium passkeys"), user verification by an R
+Chromium PIN, dialogs and the Passkeys window in the shim. The KeyStore is
+not encrypted at rest. Design, limits and what was tested:
+`docs/history/2026-12-passkeys.md`.
+
 ## Traps
 
 - **Use the same `ninja` that last built an output directory.** A different

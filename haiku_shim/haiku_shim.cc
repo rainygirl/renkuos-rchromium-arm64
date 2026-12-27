@@ -34,6 +34,9 @@
 #include <FindDirectory.h>
 #include <Input.h>
 #include <InterfaceDefs.h>
+#include <Key.h>
+#include <KeyStore.h>
+#include <LayoutBuilder.h>
 #include <ListItem.h>
 #include <Locker.h>
 #include <MenuItem.h>
@@ -48,6 +51,8 @@
 #include <Screen.h>
 #include <ScrollView.h>
 #include <String.h>
+#include <SpaceLayoutItem.h>
+#include <StringView.h>
 #include <StringItem.h>
 #include <TextControl.h>
 #include <TextView.h>
@@ -343,6 +348,7 @@ const uint32 kMsgSuggestionPicked = 'rchP';
 const uint32 kMsgSaveImage = 'rchW';
 const uint32 kMsgDefaultBrowser = 'rchY';
 const uint32 kMsgFocusAddress = 'rchU';
+const uint32 kMsgShowPasskeys = 'rchQ';
 
 // Haiku scales its UI by the default font size, 12 pt being 1x (RENKU's
 // Retina mode sets 24 pt). The toolbar follows it, or at 2x its 30-pixel
@@ -1203,6 +1209,8 @@ class AddressEscapeFilter : public BMessageFilter {
 
 void ShowDownloadsWindow();
 void RunDefaultBrowserScript();
+void ShowPasskeysWindow();
+const char* Tr(const char* english, const char* korean);
 
 // Pages worth keeping in the history: not about:blank, data: or the like.
 bool IsHistoryURL(const std::string& url) {
@@ -1672,6 +1680,9 @@ class BrowserChromeView : public BView, public BookmarkOpener {
       case kMsgDefaultBrowser:
         RunDefaultBrowserScript();
         return;
+      case kMsgShowPasskeys:
+        ShowPasskeysWindow();
+        return;
       case kMsgInstall:
         if (delegate_ != NULL) {
           delegate_->OnInstall();
@@ -1827,6 +1838,9 @@ class BrowserChromeView : public BView, public BookmarkOpener {
                                 new BMessage(kMsgShowHistory)));
     menu->AddItem(new BMenuItem("Downloads" B_UTF8_ELLIPSIS,
                                 new BMessage(kMsgShowDownloads)));
+    menu->AddItem(new BMenuItem(Tr("Passkeys" B_UTF8_ELLIPSIS,
+                                   "패스키" B_UTF8_ELLIPSIS),
+                                new BMessage(kMsgShowPasskeys)));
     menu->AddSeparatorItem();
     menu->AddItem(new BMenuItem("Default browser" B_UTF8_ELLIPSIS,
                                 new BMessage(kMsgDefaultBrowser)));
@@ -3174,6 +3188,791 @@ extern "C" void HaikuShimNotifyOutOfMemory(const char* page) {
   }
   if (resume_thread(thread) != B_OK)
     g_oom_alert_up.store(0);
+}
+
+
+// ---------------------------------------------------------------- passkeys
+//
+// R Chromium's own platform authenticator. Chromium (content/shell/browser/
+// haiku_passkeys.cc) does the cryptography and decides what to ask; this part
+// keeps the keys in the Haiku KeyStore and draws the dialogs that ask for the
+// R Chromium PIN.
+
+namespace {
+
+// Korean when it is the user's first language in the Locale preferences,
+// English otherwise. Read from the preflet's settings file, as
+// BLocaleRoster does, so the shim does not need liblocale.
+bool PreferKorean() {
+  static int cached = -1;
+  if (cached < 0) {
+    int korean = 0;
+    BPath path;
+    BFile file;
+    BMessage settings;
+    const char* language = NULL;
+    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK &&
+        path.Append("Locale settings") == B_OK &&
+        file.SetTo(path.Path(), B_READ_ONLY) == B_OK &&
+        settings.Unflatten(&file) == B_OK &&
+        settings.FindString("language", 0, &language) == B_OK &&
+        language != NULL && strncmp(language, "ko", 2) == 0) {
+      korean = 1;
+    }
+    cached = korean;
+  }
+  return cached == 1;
+}
+
+const char* Tr(const char* english, const char* korean) {
+  return PreferKorean() ? korean : english;
+}
+
+// Replaces "%1" and "%2" in `pattern`.
+std::string Fill(const char* pattern, const std::string& one,
+                 const std::string& two = std::string()) {
+  std::string out;
+  for (const char* p = pattern; *p != '\0'; ++p) {
+    if (p[0] == '%' && (p[1] == '1' || p[1] == '2')) {
+      out += p[1] == '1' ? one : two;
+      ++p;
+      continue;
+    }
+    out += *p;
+  }
+  return out;
+}
+
+// ---- KeyStore
+
+status_t EnsureKeyring(BKeyStore& store, const char* keyring) {
+  const status_t result = store.AddKeyring(keyring);
+  return result == B_NAME_IN_USE ? B_OK : result;
+}
+
+int ShimKeyStoreStatus(status_t status) {
+  if (status == B_OK)
+    return kShimKeyStoreOk;
+  if (status == B_NOT_ALLOWED)
+    return kShimKeyStoreDenied;
+  return kShimKeyStoreFailed;
+}
+
+void AppendLengthPrefixed(std::string* out, const void* data, size_t size) {
+  const uint32 length = static_cast<uint32>(size);
+  const unsigned char bytes[4] = {
+      static_cast<unsigned char>(length & 0xff),
+      static_cast<unsigned char>((length >> 8) & 0xff),
+      static_cast<unsigned char>((length >> 16) & 0xff),
+      static_cast<unsigned char>((length >> 24) & 0xff)};
+  out->append(reinterpret_cast<const char*>(bytes), 4);
+  if (size > 0)
+    out->append(static_cast<const char*>(data), size);
+}
+
+// Finds the key called `identifier` by enumerating the keyring. GetKey would
+// do it in one call, but it is a separate permission in keystore_server and
+// would mean one more "Application keyring access" question for the user.
+status_t FindKeyByIdentifier(BKeyStore& store, const char* keyring,
+                             const char* identifier, BKey* found) {
+  uint32 cookie = 0;
+  while (true) {
+    BKey key;
+    const status_t result = store.GetNextKey(keyring, B_KEY_TYPE_ANY,
+                                             B_KEY_PURPOSE_ANY, cookie, key);
+    if (result != B_OK)
+      return result;
+    if (strcmp(key.Identifier(), identifier) == 0) {
+      *found = key;
+      return B_OK;
+    }
+  }
+}
+
+// ---- The passkey dialog
+
+const uint32 kMsgPasskeyOk = 'rpkO';
+const uint32 kMsgPasskeyCancel = 'rpkC';
+const uint32 kMsgPasskeyCloseSilently = 'rpkQ';
+
+BLocker g_passkey_prompts_lock("rchromium passkey prompts");
+std::vector<std::pair<int, BMessenger> > g_passkey_prompts;
+
+void RegisterPasskeyPrompt(int id, BWindow* window) {
+  BAutolock guard(g_passkey_prompts_lock);
+  g_passkey_prompts.push_back(std::make_pair(id, BMessenger(window)));
+}
+
+void UnregisterPasskeyPrompt(int id) {
+  BAutolock guard(g_passkey_prompts_lock);
+  for (size_t i = 0; i < g_passkey_prompts.size(); ++i) {
+    if (g_passkey_prompts[i].first == id) {
+      g_passkey_prompts.erase(g_passkey_prompts.begin() + i);
+      return;
+    }
+  }
+}
+
+// Splits `text` into lines no wider than `width` in `font`: at spaces, and
+// inside a word only if the word alone is too wide (whole UTF-8 characters).
+// "\n" starts a new line; an empty line stays.
+std::vector<std::string> WrapText(const BFont& font, const std::string& text,
+                                  float width) {
+  std::vector<std::string> lines;
+  size_t start = 0;
+  while (start <= text.size()) {
+    size_t end = text.find('\n', start);
+    if (end == std::string::npos)
+      end = text.size();
+    const std::string paragraph = text.substr(start, end - start);
+    std::string line;
+    size_t i = 0;
+    while (i < paragraph.size()) {
+      size_t space = paragraph.find(' ', i);
+      if (space == std::string::npos)
+        space = paragraph.size();
+      std::string word = paragraph.substr(i, space - i);
+      i = space + 1;
+      std::string candidate = line.empty() ? word : line + " " + word;
+      if (font.StringWidth(candidate.c_str()) <= width) {
+        line = candidate;
+        continue;
+      }
+      if (!line.empty()) {
+        lines.push_back(line);
+        line.clear();
+      }
+      // A word wider than the line on its own: break it by characters.
+      while (font.StringWidth(word.c_str()) > width) {
+        size_t cut = 0;
+        size_t next = 0;
+        while (next < word.size()) {
+          size_t n = next + 1;
+          while (n < word.size() && (word[n] & 0xc0) == 0x80)
+            ++n;
+          if (font.StringWidth(word.substr(0, n).c_str()) > width)
+            break;
+          cut = next = n;
+        }
+        if (cut == 0) {
+          cut = 1;
+          while (cut < word.size() && (word[cut] & 0xc0) == 0x80)
+            ++cut;
+        }
+        lines.push_back(word.substr(0, cut));
+        word = word.substr(cut);
+      }
+      line = word;
+    }
+    lines.push_back(line);
+    if (end == text.size())
+      break;
+    start = end + 1;
+  }
+  return lines;
+}
+
+class PasskeyWindow : public BWindow {
+ public:
+  PasskeyWindow(int id, const PasskeyPrompt& prompt,
+                PasskeyPromptHandler handler)
+      : BWindow(BRect(0, 0, 100, 100),
+                Tr("R Chromium passkey", "R Chromium 패스키"),
+                B_TITLED_WINDOW_LOOK, B_MODAL_APP_WINDOW_FEEL,
+                B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE |
+                    B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS |
+                    B_CLOSE_ON_ESCAPE),
+        id_(id),
+        kind_(prompt.kind),
+        handler_(handler),
+        min_pin_length_(prompt.min_pin_length > 0 ? prompt.min_pin_length : 4) {
+    const std::string rp = prompt.rp_id != NULL ? prompt.rp_id : "";
+    const std::string user = prompt.user_name != NULL ? prompt.user_name : "";
+    std::string heading;
+    std::string text;
+    bool notice = false;
+    switch (kind_) {
+      case kShimPasskeySetPin:
+        heading = Tr("Set a passkey PIN", "패스키 PIN 설정");
+        text = Fill(Tr("R Chromium keeps passkeys on this computer and asks "
+                       "for a PIN each time one is made or used. Choose a "
+                       "PIN of at least %1 characters (letters or digits) "
+                       "and enter it twice.",
+                       "R Chromium은 패스키를 이 컴퓨터에 저장하고, 패스키를 "
+                       "만들거나 쓸 때마다 PIN을 묻습니다. %1자 이상(숫자나 "
+                       "문자)의 PIN을 정해 두 번 입력하세요."),
+                    std::to_string(min_pin_length_));
+        break;
+      case kShimPasskeyCreate:
+        heading = Tr("Create a passkey", "패스키 만들기");
+        text = Fill(Tr("Save a passkey for %1 on %2 in R Chromium?\n"
+                       "Enter your R Chromium PIN to continue.",
+                       "%2의 %1 계정 패스키를 R Chromium에 저장할까요?\n"
+                       "계속하려면 R Chromium PIN을 입력하세요."),
+                    user.empty() ? Tr("this account", "이") : user, rp);
+        break;
+      case kShimPasskeyGet:
+        heading = Tr("Sign in with a passkey", "패스키로 로그인");
+        text = Fill(prompt.account_count > 1
+                        ? Tr("Choose an account to sign in to %1 with, and "
+                             "enter your R Chromium PIN.",
+                             "%1에 로그인할 계정을 고르고 R Chromium PIN을 "
+                             "입력하세요.")
+                        : Tr("Sign in to %1 as %2?\n"
+                             "Enter your R Chromium PIN to continue.",
+                             "%1에 %2(으)로 로그인할까요?\n"
+                             "계속하려면 R Chromium PIN을 입력하세요."),
+                    rp,
+                    prompt.account_count > 0 && prompt.accounts[0] != NULL
+                        ? prompt.accounts[0]
+                        : "");
+        break;
+      case kShimPasskeyNoPasskey:
+        notice = true;
+        heading = Tr("No passkey", "패스키 없음");
+        text = Fill(Tr("R Chromium has no passkey for %1 on this computer. "
+                       "Sign in another way.",
+                       "이 컴퓨터의 R Chromium에는 %1의 패스키가 없습니다. "
+                       "다른 방법으로 로그인하세요."),
+                    rp);
+        break;
+      case kShimPasskeyExcluded:
+        notice = true;
+        heading = Tr("Passkey already saved", "이미 저장된 패스키");
+        text = Fill(Tr("R Chromium already has a passkey for this account on "
+                       "%1.",
+                       "R Chromium에 이미 %1의 이 계정 패스키가 있습니다."),
+                    rp);
+        break;
+      case kShimPasskeyLocked:
+        notice = true;
+        heading = Tr("PIN locked", "PIN 잠김");
+        text = Fill(Tr("The PIN was entered wrongly too many times. Try "
+                       "again in %1 minutes.",
+                       "PIN을 너무 여러 번 틀렸습니다. %1분 뒤에 다시 "
+                       "시도하세요."),
+                    std::to_string(prompt.minutes > 0 ? prompt.minutes : 1));
+        break;
+      case kShimPasskeyDenied:
+        notice = true;
+        heading = Tr("Keyring access denied", "키링 접근 거부됨");
+        text = Tr("R Chromium keeps passkeys in the \"" HAIKU_SHIM_PASSKEY_KEYRING
+                  "\" keyring, and access to it was disallowed. Allow it "
+                  "when the system asks, to use passkeys.",
+                  "R Chromium은 패스키를 \"" HAIKU_SHIM_PASSKEY_KEYRING
+                  "\" 키링에 저장하는데, 접근이 거부되었습니다. 패스키를 "
+                  "쓰려면 시스템이 물을 때 허용하세요.");
+        break;
+      default:
+        notice = true;
+        heading = Tr("Passkeys unavailable", "패스키를 쓸 수 없음");
+        text = Tr("R Chromium could not reach the Haiku KeyStore, where it "
+                  "keeps passkeys.",
+                  "R Chromium이 패스키를 저장하는 Haiku 키스토어에 접근하지 "
+                  "못했습니다.");
+        break;
+    }
+
+    const float scale = UiScale();
+    const float width = roundf(380.0f * scale);
+
+    BStringView* heading_view = new BStringView("heading", heading.c_str());
+    BFont bold(be_bold_font);
+    bold.SetSize(be_bold_font->Size() * 1.15f);
+    heading_view->SetFont(&bold);
+
+    // The message as lines of BStringViews, wrapped here: a word-wrapped
+    // BTextView gets no height in a layout until it has a width, and the
+    // window was sized without it.
+    BGroupLayout* layout = BLayoutBuilder::Group<>(this, B_VERTICAL)
+                               .SetInsets(B_USE_WINDOW_SPACING)
+                               .Add(heading_view)
+                               .Layout();
+    // Added once the group is in the window's layout, so that the views
+    // become the window's children.
+    BGroupLayout* message = new BGroupLayout(B_VERTICAL, 0);
+    layout->AddItem(message);
+    for (const std::string& line : WrapText(*be_plain_font, text, width)) {
+      message->AddView(new BStringView(NULL, line.c_str()));
+    }
+    layout->AddItem(
+        BSpaceLayoutItem::CreateVerticalStrut(be_plain_font->Size() * 0.3f));
+
+    if (kind_ == kShimPasskeyGet && prompt.account_count > 1) {
+      accounts_ = new BListView("accounts", B_SINGLE_SELECTION_LIST);
+      for (int i = 0; i < prompt.account_count; ++i) {
+        accounts_->AddItem(new BStringItem(
+            prompt.accounts[i] != NULL ? prompt.accounts[i] : ""));
+      }
+      accounts_->Select(0);
+      BScrollView* scroller =
+          new BScrollView("accounts scroller", accounts_, 0, false, true);
+      const float row = be_plain_font->Size() * 1.6f;
+      const int rows = prompt.account_count < 5 ? prompt.account_count : 5;
+      scroller->SetExplicitMinSize(BSize(width, row * rows + 6));
+      scroller->SetExplicitMaxSize(BSize(width, row * rows + 6));
+      layout->AddView(scroller);
+    }
+
+    if (!notice) {
+      pin_ = new BTextControl("pin", kind_ == kShimPasskeySetPin
+                                         ? Tr("New PIN:", "새 PIN:")
+                                         : Tr("PIN:", "PIN:"),
+                              "", NULL);
+      pin_->TextView()->HideTyping(true);
+      pin_->TextView()->SetMaxBytes(63);
+      BLayoutBuilder::Grid<> grid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING);
+      grid.AddTextControl(pin_, 0, 0);
+      if (kind_ == kShimPasskeySetPin) {
+        confirm_ = new BTextControl("confirm", Tr("Confirm PIN:", "PIN 확인:"),
+                                    "", NULL);
+        confirm_->TextView()->HideTyping(true);
+        confirm_->TextView()->SetMaxBytes(63);
+        grid.AddTextControl(confirm_, 0, 1);
+      }
+      layout->AddItem(grid.Layout());
+    }
+
+    error_ = new BStringView("error", "");
+    error_->SetHighColor(ui_color(B_FAILURE_COLOR));
+    layout->AddView(error_);
+    if (prompt.wrong_pin) {
+      ShowError(prompt.tries_left > 0
+                    ? Fill(Tr("Wrong PIN. %1 tries left before it locks.",
+                              "PIN이 틀렸습니다. %1번 더 틀리면 잠깁니다."),
+                           std::to_string(prompt.tries_left))
+                    : std::string(Tr("Wrong PIN.", "PIN이 틀렸습니다.")));
+    } else {
+      error_->Hide();
+    }
+
+    BButton* ok = new BButton("ok",
+                              notice ? Tr("OK", "확인")
+                                     : kind_ == kShimPasskeySetPin
+                                           ? Tr("Set PIN", "PIN 설정")
+                                           : Tr("Continue", "계속"),
+                              new BMessage(kMsgPasskeyOk));
+    BGroupLayout* buttons = BLayoutBuilder::Group<>(B_HORIZONTAL)
+                                .AddGlue()
+                                .Layout();
+    if (!notice) {
+      buttons->AddView(new BButton("cancel", Tr("Cancel", "취소"),
+                                   new BMessage(kMsgPasskeyCancel)));
+    }
+    buttons->AddView(ok);
+    layout->AddItem(buttons);
+    SetDefaultButton(ok);
+
+    ResizeToPreferred();
+    if (pin_ != NULL)
+      pin_->MakeFocus(true);
+
+    RegisterPasskeyPrompt(id_, this);
+    CenterOnScreen();
+  }
+
+  void MessageReceived(BMessage* message) override {
+    switch (message->what) {
+      case kMsgPasskeyOk:
+        Accept();
+        return;
+      case kMsgPasskeyCancel:
+        Finish(false, "", -1);
+        return;
+      case kMsgPasskeyCloseSilently:
+        done_ = true;
+        UnregisterPasskeyPrompt(id_);
+        Quit();
+        return;
+    }
+    BWindow::MessageReceived(message);
+  }
+
+  // The close box and Escape.
+  bool QuitRequested() override {
+    if (!done_) {
+      done_ = true;
+      UnregisterPasskeyPrompt(id_);
+      if (handler_ != NULL)
+        handler_(id_, false, "", -1);
+    }
+    return true;
+  }
+
+ private:
+  void ShowError(const std::string& text) {
+    error_->SetText(text.c_str());
+    if (error_->IsHidden())
+      error_->Show();
+  }
+
+  void Accept() {
+    if (pin_ == NULL) {
+      Finish(true, "", -1);
+      return;
+    }
+    const std::string pin = pin_->Text();
+    if (static_cast<int>(pin.size()) < min_pin_length_) {
+      ShowError(Fill(Tr("The PIN has at least %1 characters.",
+                        "PIN은 %1자 이상입니다."),
+                     std::to_string(min_pin_length_)));
+      pin_->MakeFocus(true);
+      return;
+    }
+    if (confirm_ != NULL && pin != confirm_->Text()) {
+      ShowError(Tr("The two PINs are not the same.",
+                   "두 PIN이 서로 다릅니다."));
+      confirm_->SetText("");
+      confirm_->MakeFocus(true);
+      return;
+    }
+    int account = -1;
+    if (kind_ == kShimPasskeyGet) {
+      account = accounts_ != NULL ? accounts_->CurrentSelection() : 0;
+      if (account < 0)
+        account = 0;
+    }
+    Finish(true, pin.c_str(), account);
+  }
+
+  void Finish(bool accepted, const char* pin, int account) {
+    if (done_)
+      return;
+    done_ = true;
+    UnregisterPasskeyPrompt(id_);
+    if (handler_ != NULL)
+      handler_(id_, accepted, pin, account);
+    if (pin_ != NULL)
+      pin_->SetText("");
+    if (confirm_ != NULL)
+      confirm_->SetText("");
+    Quit();
+  }
+
+  const int id_;
+  const int kind_;
+  PasskeyPromptHandler handler_;
+  const int min_pin_length_;
+  bool done_ = false;
+  BTextControl* pin_ = NULL;
+  BTextControl* confirm_ = NULL;
+  BListView* accounts_ = NULL;
+  BStringView* error_ = NULL;
+};
+
+// ---- The passkeys window (menu -> Passkeys...)
+
+const uint32 kMsgPasskeysSelect = 'rpkS';
+const uint32 kMsgPasskeysDelete = 'rpkD';
+const uint32 kMsgPasskeysReset = 'rpkR';
+
+// One "key=hex" line of a record that content/shell/browser/
+// haiku_passkeys.cc wrote.
+std::string RecordField(const std::string& record, const char* name) {
+  const std::string key = std::string(name) + "=";
+  size_t at = 0;
+  while (at < record.size()) {
+    size_t end = record.find('\n', at);
+    if (end == std::string::npos)
+      end = record.size();
+    if (record.compare(at, key.size(), key) == 0) {
+      std::string out;
+      for (size_t i = at + key.size(); i + 1 < end; i += 2) {
+        char hex[3] = {record[i], record[i + 1], 0};
+        out += static_cast<char>(strtol(hex, NULL, 16));
+      }
+      return out;
+    }
+    at = end + 1;
+  }
+  return std::string();
+}
+
+class PasskeyListItem : public BStringItem {
+ public:
+  PasskeyListItem(const char* label, const std::string& identifier)
+      : BStringItem(label), identifier_(identifier) {}
+  const std::string& identifier() const { return identifier_; }
+
+ private:
+  std::string identifier_;
+};
+
+class PasskeysWindow : public BWindow {
+ public:
+  PasskeysWindow()
+      : BWindow(BRect(0, 0, 100, 100), Tr("Passkeys", "패스키"),
+                B_TITLED_WINDOW,
+                B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS) {
+    const float scale = UiScale();
+    list_ = new BListView("passkeys", B_SINGLE_SELECTION_LIST);
+    list_->SetSelectionMessage(new BMessage(kMsgPasskeysSelect));
+    BScrollView* scroller =
+        new BScrollView("passkeys scroller", list_, 0, false, true);
+    scroller->SetExplicitMinSize(BSize(roundf(420 * scale),
+                                       roundf(180 * scale)));
+    status_ = new BStringView("status", "");
+    delete_ = new BButton("delete", Tr("Delete" B_UTF8_ELLIPSIS,
+                                       "삭제" B_UTF8_ELLIPSIS),
+                          new BMessage(kMsgPasskeysDelete));
+    BButton* reset = new BButton(
+        "reset", Tr("Forget PIN and all passkeys" B_UTF8_ELLIPSIS,
+                    "PIN과 모든 패스키 지우기" B_UTF8_ELLIPSIS),
+        new BMessage(kMsgPasskeysReset));
+    BLayoutBuilder::Group<>(this, B_VERTICAL)
+        .SetInsets(B_USE_WINDOW_SPACING)
+        .Add(new BStringView(
+            "about", Tr("Passkeys R Chromium keeps on this computer:",
+                        "이 컴퓨터의 R Chromium에 저장된 패스키:")))
+        .Add(scroller)
+        .Add(status_)
+        .AddGroup(B_HORIZONTAL)
+            .Add(reset)
+            .AddGlue()
+            .Add(delete_)
+        .End();
+    CenterOnScreen();
+    Reload();
+  }
+
+  bool QuitRequested() override;
+
+  void Reload() {
+    while (list_->CountItems() > 0)
+      delete list_->RemoveItem(list_->CountItems() - 1);
+    has_pin_ = false;
+    BKeyStore store;
+    status_t result = EnsureKeyring(store, HAIKU_SHIM_PASSKEY_KEYRING);
+    uint32 cookie = 0;
+    while (result == B_OK) {
+      BKey key;
+      result = store.GetNextKey(HAIKU_SHIM_PASSKEY_KEYRING, B_KEY_TYPE_ANY,
+                                B_KEY_PURPOSE_ANY, cookie, key);
+      if (result != B_OK)
+        break;
+      if (strcmp(key.Identifier(), "pin") == 0) {
+        has_pin_ = true;
+        continue;
+      }
+      if (strncmp(key.Identifier(), "passkey-", 8) != 0)
+        continue;
+      const std::string record(reinterpret_cast<const char*>(key.Data()),
+                               key.DataLength());
+      std::string name = RecordField(record, "name");
+      const std::string display = RecordField(record, "display");
+      if (name.empty())
+        name = display;
+      std::string label = RecordField(record, "rp");
+      if (!name.empty())
+        label += "  \xe2\x80\x94  " + name;
+      list_->AddItem(new PasskeyListItem(label.c_str(), key.Identifier()));
+    }
+    if (result == B_NOT_ALLOWED) {
+      status_->SetText(Tr("Access to the keyring was disallowed.",
+                          "키링 접근이 거부되었습니다."));
+    } else if (result != B_OK && result != B_ENTRY_NOT_FOUND) {
+      status_->SetText(Tr("The Haiku KeyStore could not be read.",
+                          "Haiku 키스토어를 읽지 못했습니다."));
+    } else if (list_->CountItems() == 0) {
+      status_->SetText(Tr("No passkeys saved.", "저장된 패스키가 없습니다."));
+    } else {
+      status_->SetText("");
+    }
+    delete_->SetEnabled(false);
+  }
+
+  void MessageReceived(BMessage* message) override {
+    switch (message->what) {
+      case kMsgPasskeysSelect:
+        delete_->SetEnabled(list_->CurrentSelection() >= 0);
+        return;
+      case kMsgPasskeysDelete: {
+        PasskeyListItem* item = static_cast<PasskeyListItem*>(
+            list_->ItemAt(list_->CurrentSelection()));
+        if (item == NULL)
+          return;
+        const std::string question = Fill(
+            Tr("Delete the passkey \"%1\"? You will not be able to sign in "
+               "with it again.",
+               "\"%1\" 패스키를 삭제할까요? 이 패스키로는 다시 로그인할 수 "
+               "없습니다."),
+            item->Text());
+        BAlert* alert = new BAlert("delete passkey", question.c_str(),
+                                   Tr("Cancel", "취소"), Tr("Delete", "삭제"),
+                                   NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+        alert->SetShortcut(0, B_ESCAPE);
+        if (alert->Go() == 1) {
+          BKeyStore store;
+          BKey key;
+          if (FindKeyByIdentifier(store, HAIKU_SHIM_PASSKEY_KEYRING,
+                                  item->identifier().c_str(), &key) == B_OK) {
+            store.RemoveKey(HAIKU_SHIM_PASSKEY_KEYRING, key);
+          }
+          Reload();
+        }
+        return;
+      }
+      case kMsgPasskeysReset: {
+        BAlert* alert = new BAlert(
+            "reset passkeys",
+            Tr("Forget the R Chromium PIN and delete every passkey R "
+               "Chromium keeps? The next passkey you create asks for a new "
+               "PIN.",
+               "R Chromium PIN을 지우고 저장된 패스키를 모두 삭제할까요? "
+               "다음에 패스키를 만들 때 새 PIN을 정합니다."),
+            Tr("Cancel", "취소"), Tr("Delete all", "모두 삭제"), NULL,
+            B_WIDTH_AS_USUAL, B_STOP_ALERT);
+        alert->SetShortcut(0, B_ESCAPE);
+        if (alert->Go() == 1) {
+          BKeyStore store;
+          // Deleting shifts the enumeration, so start over after each.
+          for (int guard = 0; guard < 10000; ++guard) {
+            uint32 cookie = 0;
+            BKey key;
+            if (store.GetNextKey(HAIKU_SHIM_PASSKEY_KEYRING, B_KEY_TYPE_ANY,
+                                 B_KEY_PURPOSE_ANY, cookie, key) != B_OK ||
+                store.RemoveKey(HAIKU_SHIM_PASSKEY_KEYRING, key) != B_OK) {
+              break;
+            }
+          }
+          Reload();
+        }
+        return;
+      }
+    }
+    BWindow::MessageReceived(message);
+  }
+
+ private:
+  BListView* list_ = NULL;
+  BStringView* status_ = NULL;
+  BButton* delete_ = NULL;
+  bool has_pin_ = false;
+};
+
+BLocker g_passkeys_window_lock("rchromium passkeys window");
+PasskeysWindow* g_passkeys_window = NULL;
+
+bool PasskeysWindow::QuitRequested() {
+  BAutolock guard(g_passkeys_window_lock);
+  g_passkeys_window = NULL;
+  return true;
+}
+
+// From the toolbar menu. A new window each time it was closed, so the list is
+// read again (and keystore_server's question, if any, comes up then).
+void ShowPasskeysWindow() {
+  BAutolock guard(g_passkeys_window_lock);
+  if (g_passkeys_window == NULL) {
+    g_passkeys_window = new PasskeysWindow();
+    g_passkeys_window->Show();
+    return;
+  }
+  if (g_passkeys_window->Lock()) {
+    g_passkeys_window->Reload();
+    g_passkeys_window->Activate(true);
+    g_passkeys_window->Unlock();
+  }
+}
+
+}  // namespace
+
+extern "C" int HaikuShimKeyStoreReadAll(const char* keyring, void** out,
+                                        size_t* size) {
+  *out = NULL;
+  *size = 0;
+  BKeyStore store;
+  status_t result = EnsureKeyring(store, keyring);
+  if (result != B_OK)
+    return ShimKeyStoreStatus(result);
+  std::string buffer;
+  uint32 cookie = 0;
+  while (true) {
+    BKey key;
+    result = store.GetNextKey(keyring, B_KEY_TYPE_ANY, B_KEY_PURPOSE_ANY,
+                              cookie, key);
+    if (result == B_ENTRY_NOT_FOUND)
+      break;
+    if (result != B_OK)
+      return ShimKeyStoreStatus(result);
+    AppendLengthPrefixed(&buffer, key.Identifier(), strlen(key.Identifier()));
+    AppendLengthPrefixed(&buffer, key.Data(), key.DataLength());
+  }
+  if (!buffer.empty()) {
+    *out = malloc(buffer.size());
+    if (*out == NULL)
+      return kShimKeyStoreFailed;
+    memcpy(*out, buffer.data(), buffer.size());
+    *size = buffer.size();
+  }
+  return kShimKeyStoreOk;
+}
+
+extern "C" int HaikuShimKeyStoreAdd(const char* keyring, int purpose,
+                                    const char* identifier,
+                                    const char* secondary_identifier,
+                                    const void* data, size_t size) {
+  BKeyStore store;
+  status_t result = EnsureKeyring(store, keyring);
+  if (result != B_OK)
+    return ShimKeyStoreStatus(result);
+  BKey old;
+  result = FindKeyByIdentifier(store, keyring, identifier, &old);
+  if (result == B_OK) {
+    result = store.RemoveKey(keyring, old);
+    if (result != B_OK)
+      return ShimKeyStoreStatus(result);
+  } else if (result != B_ENTRY_NOT_FOUND) {
+    return ShimKeyStoreStatus(result);
+  }
+  BKey key(purpose == kShimKeyPurposeWeb ? B_KEY_PURPOSE_WEB
+                                         : B_KEY_PURPOSE_GENERIC,
+           identifier, secondary_identifier,
+           static_cast<const uint8*>(data), size);
+  return ShimKeyStoreStatus(store.AddKey(keyring, key));
+}
+
+extern "C" int HaikuShimKeyStoreRemove(const char* keyring,
+                                       const char* identifier) {
+  BKeyStore store;
+  status_t result = EnsureKeyring(store, keyring);
+  if (result != B_OK)
+    return ShimKeyStoreStatus(result);
+  BKey key;
+  result = FindKeyByIdentifier(store, keyring, identifier, &key);
+  if (result == B_ENTRY_NOT_FOUND)
+    return kShimKeyStoreOk;
+  if (result != B_OK)
+    return ShimKeyStoreStatus(result);
+  return ShimKeyStoreStatus(store.RemoveKey(keyring, key));
+}
+
+extern "C" void HaikuShimPasskeyPrompt(int prompt_id,
+                                       const PasskeyPrompt* prompt,
+                                       PasskeyPromptHandler handler) {
+  if (be_app == NULL || prompt == NULL) {
+    if (handler != NULL)
+      handler(prompt_id, false, "", -1);
+    return;
+  }
+  PasskeyWindow* window = new PasskeyWindow(prompt_id, *prompt, handler);
+  window->Show();
+}
+
+extern "C" void HaikuShimPasskeyPromptClose(int prompt_id) {
+  BMessenger target;
+  {
+    BAutolock guard(g_passkey_prompts_lock);
+    for (size_t i = 0; i < g_passkey_prompts.size(); ++i) {
+      if (g_passkey_prompts[i].first == prompt_id) {
+        target = g_passkey_prompts[i].second;
+        g_passkey_prompts.erase(g_passkey_prompts.begin() + i);
+        break;
+      }
+    }
+  }
+  if (target.IsValid())
+    target.SendMessage(kMsgPasskeyCloseSilently);
 }
 
 }  // namespace haiku_shim

@@ -143,6 +143,12 @@ for s in action cookies extension tab_groups tabs web_navigation windows; do
 done
 python3 "$HERE/port-shell-extensions.py" "$SRC"
 
+# 7. Passkeys: R Chromium's own platform authenticator for WebAuthn, keys in
+#    the Haiku KeyStore, the user verified by an R Chromium PIN
+#    (files/content/shell/browser/haiku_passkeys.cc). After
+#    port-shell-extensions.py, whose BUILD.gn block it anchors next to.
+python3 "$HERE/port-shell-passkeys.py" "$SRC"
+
 cat <<'USAGE'
 
 Done. Configure with:

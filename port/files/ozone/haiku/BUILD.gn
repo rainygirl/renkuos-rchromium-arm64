@@ -19,6 +19,8 @@ source_set("haiku") {
     "haiku_beapi.cc",
     "haiku_input_method.cc",
     "haiku_input_method.h",
+    "haiku_passkeys_bridge.cc",
+    "haiku_passkeys_bridge.h",
     "haiku_toolbar_bridge.cc",
     "haiku_toolbar_bridge.h",
     "haiku_beapi.h",

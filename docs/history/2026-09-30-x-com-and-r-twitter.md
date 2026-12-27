@@ -225,6 +225,9 @@ hang. Verified on the guest with 154.0.8036.0-12:
 implementation, or at least a request path that rejects promptly instead of
 hanging. Undo this when there is something to authenticate with.
 
+(2026-12-27: undone. R Chromium has a platform authenticator of its own now,
+and a request it cannot serve ends at once; see `2026-12-passkeys.md`.)
+
 R Twitter's launcher passes `--disable-blink-features=WebAuth` as well. That
 is deliberate duplication: it has to keep working against an R Chromium older
 than this one.

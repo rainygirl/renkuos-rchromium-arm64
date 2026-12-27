@@ -282,6 +282,80 @@ void* HaikuShimClipboardRead(const char* type, size_t* size);
 // when the clipboard is empty.
 char* HaikuShimClipboardTypes(size_t* size);
 
+// Passkeys: R Chromium's own platform authenticator (WebAuthn). Chromium does
+// the cryptography and decides what to ask; the shim keeps the keys in the
+// Haiku KeyStore and draws the dialogs. See
+// content/shell/browser/haiku_passkeys.cc in the port.
+//
+// The KeyStore calls block until keystore_server answers, which can include
+// its own "Application keyring access" window the first time, so call them
+// off the UI thread. They return one of these.
+enum {
+  kShimKeyStoreOk = 0,
+  kShimKeyStoreDenied = 1,  // the user disallowed access to the keyring
+  kShimKeyStoreFailed = 2,  // no keystore_server, or another error
+};
+enum {
+  kShimKeyPurposeGeneric = 0,
+  kShimKeyPurposeWeb = 1,
+};
+// The keyring R Chromium keeps its passkeys and PIN in.
+#define HAIKU_SHIM_PASSKEY_KEYRING "R Chromium passkeys"
+// Every key in `keyring` (created if missing), as one malloc()ed buffer the
+// caller free()s: for each key a 32-bit little-endian length and the
+// identifier, then a length and the data. `*out` is null when there are none.
+int HaikuShimKeyStoreReadAll(const char* keyring, void** out, size_t* size);
+// Adds a generic key, replacing the one with the same identifier if any.
+int HaikuShimKeyStoreAdd(const char* keyring,
+                         int purpose,
+                         const char* identifier,
+                         const char* secondary_identifier,
+                         const void* data,
+                         size_t size);
+// Removes the key with this identifier; one that is not there is not an
+// error.
+int HaikuShimKeyStoreRemove(const char* keyring, const char* identifier);
+
+// The passkey dialog. `kind` says what it asks; the shim words it, in Korean
+// when that is the user's first language and in English otherwise.
+enum {
+  kShimPasskeySetPin = 0,    // a new PIN, twice; no PIN exists yet
+  kShimPasskeyCreate = 1,    // the PIN, to save a passkey for user_name
+  kShimPasskeyGet = 2,       // the PIN, to sign in as one of `accounts`
+  kShimPasskeyNoPasskey = 3, // notice: none saved for rp_id
+  kShimPasskeyExcluded = 4,  // notice: rp_id already has one for this user
+  kShimPasskeyLocked = 5,    // notice: too many wrong PINs, `minutes` to wait
+  kShimPasskeyFailed = 6,    // notice: the KeyStore could not be used
+  kShimPasskeyDenied = 7,    // notice: keyring access was disallowed
+};
+struct PasskeyPrompt {
+  int kind;
+  const char* rp_id;
+  const char* user_name;
+  const char* const* accounts;
+  int account_count;
+  // Shown above the PIN field: the PIN last given was wrong, and how many
+  // tries are left before the PIN locks.
+  bool wrong_pin;
+  int tries_left;
+  int minutes;
+  int min_pin_length;
+};
+// Runs once on the dialog's thread when the user answers it: `accepted` is
+// false for Cancel, the close box or Escape. `pin` is valid only for the
+// call. `account` indexes `accounts` (kShimPasskeyGet), else -1.
+typedef void (*PasskeyPromptHandler)(int prompt_id,
+                                     bool accepted,
+                                     const char* pin,
+                                     int account);
+// Opens the dialog; `prompt_id` is the caller's, handed back to `handler`.
+// Strings are copied.
+void HaikuShimPasskeyPrompt(int prompt_id,
+                            const PasskeyPrompt* prompt,
+                            PasskeyPromptHandler handler);
+// Closes the dialog without calling its handler (the request went away).
+void HaikuShimPasskeyPromptClose(int prompt_id);
+
 }  // extern "C"
 
 }  // namespace haiku_shim
