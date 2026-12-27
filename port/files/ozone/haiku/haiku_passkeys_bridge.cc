@@ -99,8 +99,34 @@ int ShimKind(HaikuPasskeyPrompt::Kind kind) {
       return haiku_shim::kShimPasskeyDenied;
     case HaikuPasskeyPrompt::Kind::kFailed:
       return haiku_shim::kShimPasskeyFailed;
+    case HaikuPasskeyPrompt::Kind::kChangePin:
+      return haiku_shim::kShimPasskeyChangePin;
+    case HaikuPasskeyPrompt::Kind::kPinChanged:
+      return haiku_shim::kShimPasskeyPinChanged;
+    case HaikuPasskeyPrompt::Kind::kNoPin:
+      return haiku_shim::kShimPasskeyNoPin;
   }
   return haiku_shim::kShimPasskeyFailed;
+}
+
+struct ChangePinTarget {
+  base::Lock lock;
+  scoped_refptr<base::SingleThreadTaskRunner> task_runner GUARDED_BY(lock);
+  base::RepeatingClosure callback GUARDED_BY(lock);
+};
+
+ChangePinTarget& GetChangePinTarget() {
+  static base::NoDestructor<ChangePinTarget> target;
+  return *target;
+}
+
+// Runs on the Passkeys window's thread.
+void OnShimChangePin() {
+  ChangePinTarget& target = GetChangePinTarget();
+  base::AutoLock guard(target.lock);
+  if (target.task_runner && target.callback) {
+    target.task_runner->PostTask(FROM_HERE, target.callback);
+  }
 }
 
 }  // namespace
@@ -207,6 +233,16 @@ void HaikuPasskeyPromptClose(int id) {
     }
   }
   haiku_shim::HaikuShimPasskeyPromptClose(id);
+}
+
+void HaikuPasskeySetChangePinCallback(base::RepeatingClosure callback) {
+  ChangePinTarget& target = GetChangePinTarget();
+  {
+    base::AutoLock guard(target.lock);
+    target.task_runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+    target.callback = std::move(callback);
+  }
+  haiku_shim::HaikuShimSetPasskeyChangePinHandler(&OnShimChangePin);
 }
 
 }  // namespace ui

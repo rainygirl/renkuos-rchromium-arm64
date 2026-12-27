@@ -53,6 +53,7 @@
 #include "third_party/blink/public/mojom/manifest/display_mode.mojom.h"
 #include "third_party/blink/public/mojom/manifest/manifest.mojom.h"
 #include "third_party/skia/include/core/SkBitmap.h"
+#include "content/shell/browser/haiku_passkeys.h"
 #include "content/shell/browser/shell.h"
 #include "content/shell/browser/shell_address_input.h"
 #include "content/shell/browser/shell_browser_context.h"
@@ -814,6 +815,8 @@ void ShellPlatformDelegate::Initialize(const gfx::Size& default_window_size) {
   platform_->aura =
       std::make_unique<ShellPlatformDataAura>(default_window_size);
   platform_->discarder = ShellDiscarder::Create();
+  // Menu -> Passkeys... -> Change PIN... (haiku_passkeys.cc).
+  HaikuPasskeysInit();
   // Links and files from other applications open in a new window of this
   // browser (R Chromium as the default browser). Not in an installed web
   // app, whose windows have no toolbar to go elsewhere from.

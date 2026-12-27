@@ -10,8 +10,10 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
+#include "base/check_op.h"
 #include "base/containers/span.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
@@ -25,6 +27,9 @@
 #include "base/task/task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
+#include "content/public/browser/browser_context.h"
+#include "content/shell/browser/shell_browser_context.h"
+#include "content/shell/browser/shell_content_browser_client.h"
 #include "crypto/hash.h"
 #include "crypto/keypair.h"
 #include "crypto/random.h"
@@ -48,7 +53,10 @@
 #include "device/fido/public/fido_types.h"
 #include "device/fido/public/public_key_credential_user_entity.h"
 #include "device/fido/public_key.h"
+#include "third_party/boringssl/src/include/openssl/aead.h"
 #include "third_party/boringssl/src/include/openssl/evp.h"
+#include "third_party/boringssl/src/include/openssl/hkdf.h"
+#include "third_party/boringssl/src/include/openssl/mem.h"
 #include "ui/ozone/platform/haiku/haiku_passkeys_bridge.h"
 
 namespace content {
@@ -60,21 +68,72 @@ using device::MakeCredentialStatus;
 
 constexpr char kAuthenticatorId[] = "RChromiumPasskeys";
 
-// KeyStore identifiers in ui::kHaikuPasskeyKeyring. The shim's Passkeys
-// window reads the same records (haiku_shim.cc, RecordField()).
-constexpr char kPinIdentifier[] = "pin";
+// ---- What is in the keyring (ui::kHaikuPasskeyKeyring)
+//
+// Every record is text: a magic line, then "name=hex" lines. The shim's
+// Passkeys window reads the same records (haiku_shim.cc, RecordField()) for
+// the site and account names, which are never encrypted.
+//
+// Format 1 (R Chromium -41/-32), still read:
+//   "pin"                 rchromium-passkey-pin 1: salt, iterations, hash --
+//                         PBKDF2-HMAC-SHA256 of the PIN.
+//   "passkey-<cred hex>"  rchromium-passkey 1: ... key=<PKCS#8, in the clear>
+// Format 2, written:
+//   "pin-<kek id hex>"    rchromium-passkey-pin 2: kek (id), gen, kdf, salt,
+//                         n, r, p, verifier; prevkek and prev after a PIN
+//                         change (below).
+//   "passkey-<cred hex>-<kek id hex>"
+//                         rchromium-passkey 2: rp, rpname, user, name,
+//                         display, cred, created, kek, wrapped -- the PKCS#8
+//                         private key sealed with AES-256-GCM.
+//
+// The keys, from a PIN and its record:
+//   S        = scrypt(PIN, salt, N=2^15, r=8, p=1), 32 bytes
+//   verifier = HKDF-SHA256(S, salt=kek id, info=kVerifierInfo), stored
+//   KEK      = HKDF-SHA256(S, salt=kek id, info=kKekInfo), never stored
+// One slow derivation gives both; HKDF with different labels keeps the
+// stored verifier from saying anything about the KEK beyond the PIN itself.
+// scrypt rather than PBKDF2 because the records can be copied and attacked
+// offline, and its 32 MB per guess costs a GPU far more than PBKDF2 does.
+//
+// A wrapped key is nonce (12 bytes) || ciphertext || tag, its associated
+// data the format, the kek id, the rp id, the credential id and the user id,
+// each length-prefixed: a record cannot be moved to another site, credential
+// or account, or put under another PIN record, without failing to open.
+//
+// The PIN record with the highest gen is the current one; each change of the
+// PIN writes a new record (new kek id, salt and KEK) and keeps the previous
+// KEK in it, sealed with the new one ("prev"), so that passkeys a crash left
+// under the previous KEK still open with the new PIN and are moved over the
+// next time the PIN is entered. Records are always written before the ones
+// they replace are removed: a crash at any point leaves every passkey
+// readable with the PIN the user last chose.
+constexpr char kPinV1Identifier[] = "pin";
+constexpr char kPinPrefix[] = "pin-";
 constexpr char kPasskeyPrefix[] = "passkey-";
-constexpr char kPasskeyMagic[] = "rchromium-passkey 1";
-constexpr char kPinMagic[] = "rchromium-passkey-pin 1";
+constexpr char kPasskeyMagicV1[] = "rchromium-passkey 1";
+constexpr char kPasskeyMagicV2[] = "rchromium-passkey 2";
+constexpr char kPinMagicV1[] = "rchromium-passkey-pin 1";
+constexpr char kPinMagicV2[] = "rchromium-passkey-pin 2";
+constexpr char kVerifierInfo[] = "R Chromium passkeys 2: PIN verifier";
+constexpr char kKekInfo[] = "R Chromium passkeys 2: key-encryption key";
+constexpr char kPrevKekAd[] = "R Chromium passkeys 2: previous key";
 
 constexpr int kMinPinLength = 4;
 // Wrong PINs in a row before the PIN locks, and for how long it locks. Once
 // locked, each further wrong PIN locks it again.
 constexpr int kPinTries = 5;
 constexpr base::TimeDelta kPinLockTime = base::Minutes(5);
-constexpr uint32_t kPinIterations = 100000;
-constexpr size_t kPinSaltLength = 16;
 constexpr size_t kPinHashLength = 32;
+constexpr size_t kSaltLength = 16;
+constexpr size_t kKekIdLength = 8;
+constexpr size_t kKeyLength = 32;
+constexpr size_t kNonceLength = 12;
+constexpr uint64_t kScryptN = 1 << 15;
+constexpr uint64_t kScryptR = 8;
+constexpr uint64_t kScryptP = 1;
+// Twice what N=2^15, r=8 needs; records asking for more are refused.
+constexpr size_t kScryptMaxMemory = 64 * 1024 * 1024;
 // The wrong-PIN count lives in the profile, not in the KeyStore: it changes
 // on every wrong PIN, and each KeyStore write would be one more "remove a
 // key" permission for keystore_server to ask about.
@@ -88,26 +147,76 @@ constexpr int32_t kEs256 =
     static_cast<int32_t>(device::CoseAlgorithmIdentifier::kEs256);
 constexpr int32_t kAlgorithms[] = {kEs256};
 
+void Wipe(std::vector<uint8_t>& bytes) {
+  if (!bytes.empty()) {
+    OPENSSL_cleanse(bytes.data(), bytes.size());
+  }
+  bytes.clear();
+}
+
+void Wipe(std::string& text) {
+  if (!text.empty()) {
+    OPENSSL_cleanse(text.data(), text.size());
+  }
+  text.clear();
+}
+
+// Bytes that are wiped when they go: private keys and the keys that seal
+// them.
+class Secret {
+ public:
+  Secret() = default;
+  explicit Secret(size_t size) : bytes_(size) {}
+  explicit Secret(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+  Secret(Secret&& other) : bytes_(std::move(other.bytes_)) {
+    other.bytes_.clear();
+  }
+  Secret& operator=(Secret&& other) {
+    if (this != &other) {
+      Wipe(bytes_);
+      bytes_ = std::move(other.bytes_);
+      other.bytes_.clear();
+    }
+    return *this;
+  }
+  Secret(const Secret&) = delete;
+  Secret& operator=(const Secret&) = delete;
+  ~Secret() { Wipe(bytes_); }
+
+  bool empty() const { return bytes_.empty(); }
+  size_t size() const { return bytes_.size(); }
+  uint8_t* data() { return bytes_.data(); }
+  const uint8_t* data() const { return bytes_.data(); }
+  base::span<const uint8_t> span() const { return bytes_; }
+
+ private:
+  std::vector<uint8_t> bytes_;
+};
+
 // ---- Records
 
 struct Passkey {
   Passkey() = default;
   Passkey(const Passkey&) = default;
   Passkey& operator=(const Passkey&) = default;
-  ~Passkey() { std::fill(private_key.begin(), private_key.end(), 0); }
+  ~Passkey() { Wipe(private_key); }
 
+  int format = 2;
+  std::string identifier;  // as read from, or to be written to, the keyring
   std::string rp_id;
   std::string rp_name;
   std::vector<uint8_t> user_id;
   std::string user_name;
   std::string display_name;
   std::vector<uint8_t> credential_id;
-  std::vector<uint8_t> private_key;  // PKCS#8 PrivateKeyInfo
   int64_t created = 0;
+  // Format 1: the PKCS#8 PrivateKeyInfo, in the clear (wiped from snapshots
+  // that go to the UI thread). Format 2 records only carry it once opened.
+  std::vector<uint8_t> private_key;
+  // Format 2: the PIN record's kek id, and the sealed private key.
+  std::vector<uint8_t> kek_id;
+  std::vector<uint8_t> wrapped;
 
-  std::string Identifier() const {
-    return kPasskeyPrefix + base::HexEncode(credential_id);
-  }
   std::string Label() const {
     if (!user_name.empty()) {
       return display_name.empty() || display_name == user_name
@@ -118,51 +227,80 @@ struct Passkey {
   }
 };
 
+std::string PasskeyIdentifier(const std::vector<uint8_t>& credential_id,
+                              const std::vector<uint8_t>& kek_id) {
+  return kPasskeyPrefix + base::HexEncode(credential_id) + "-" +
+         base::HexEncode(kek_id);
+}
+
 struct PinRecord {
+  int format = 2;
+  std::string identifier;
   std::vector<uint8_t> salt;
-  uint32_t iterations = kPinIterations;
+  // Format 1.
+  uint32_t iterations = 0;
   std::vector<uint8_t> hash;
+  // Format 2.
+  std::vector<uint8_t> kek_id;
+  uint64_t generation = 0;
+  uint64_t n = kScryptN;
+  uint64_t r = kScryptR;
+  uint64_t p = kScryptP;
+  std::vector<uint8_t> verifier;
+  // After a PIN change: the previous record's kek id and KEK, sealed with
+  // this record's KEK.
+  std::vector<uint8_t> prev_kek_id;
+  std::vector<uint8_t> prev_kek;
 };
+
+using Fields = std::vector<std::pair<std::string, std::string>>;
 
 // "magic\nkey=hex\n...": simple enough for the shim to read without a CBOR
 // parser.
-std::vector<uint8_t> Serialize(
-    const char* magic,
-    const std::vector<std::pair<std::string, std::string>>& fields) {
+std::vector<uint8_t> Serialize(const char* magic, const Fields& fields) {
   std::string text = std::string(magic) + "\n";
   for (const auto& field : fields) {
-    text += field.first + "=" + base::HexEncode(base::as_byte_span(field.second)) +
-            "\n";
+    text += field.first + "=" +
+            base::HexEncode(base::as_byte_span(field.second)) + "\n";
   }
   return std::vector<uint8_t>(text.begin(), text.end());
 }
 
-std::optional<std::vector<std::pair<std::string, std::string>>> Parse(
-    const char* magic,
+// The magic line of `data`, and its fields.
+std::optional<std::pair<std::string, Fields>> Parse(
     const std::vector<uint8_t>& data) {
-  const std::string text(data.begin(), data.end());
+  std::string text(data.begin(), data.end());
   std::vector<std::string> lines = base::SplitString(
       text, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
-  if (lines.empty() || lines[0] != magic) {
-    return std::nullopt;
-  }
-  std::vector<std::pair<std::string, std::string>> fields;
-  for (size_t i = 1; i < lines.size(); ++i) {
-    const size_t equals = lines[i].find('=');
-    if (equals == std::string::npos) {
-      return std::nullopt;
+  Wipe(text);
+  std::optional<std::pair<std::string, Fields>> out;
+  if (!lines.empty()) {
+    out.emplace();
+    out->first = lines[0];
+    for (size_t i = 1; i < lines.size(); ++i) {
+      const size_t equals = lines[i].find('=');
+      std::string value;
+      if (equals == std::string::npos ||
+          !base::HexStringToString(lines[i].substr(equals + 1), &value)) {
+        out.reset();
+        break;
+      }
+      out->second.emplace_back(lines[i].substr(0, equals), std::move(value));
     }
-    std::string value;
-    if (!base::HexStringToString(lines[i].substr(equals + 1), &value)) {
-      return std::nullopt;
-    }
-    fields.emplace_back(lines[i].substr(0, equals), std::move(value));
   }
-  return fields;
+  for (std::string& line : lines) {
+    Wipe(line);
+  }
+  return out;
 }
 
-std::string Field(const std::vector<std::pair<std::string, std::string>>& f,
-                  const char* name) {
+void WipeFields(Fields& fields) {
+  for (auto& field : fields) {
+    Wipe(field.second);
+  }
+}
+
+std::string Field(const Fields& f, const char* name) {
   for (const auto& field : f) {
     if (field.first == name) {
       return field.second;
@@ -179,108 +317,344 @@ std::string String(const std::vector<uint8_t>& v) {
   return std::string(v.begin(), v.end());
 }
 
+uint64_t Number(const Fields& f, const char* name) {
+  uint64_t value = 0;
+  base::StringToUint64(Field(f, name), &value);
+  return value;
+}
+
 std::vector<uint8_t> SerializePasskey(const Passkey& passkey) {
-  return Serialize(kPasskeyMagic,
+  DCHECK_EQ(passkey.format, 2);
+  return Serialize(kPasskeyMagicV2,
                    {{"rp", passkey.rp_id},
                     {"rpname", passkey.rp_name},
                     {"user", String(passkey.user_id)},
                     {"name", passkey.user_name},
                     {"display", passkey.display_name},
                     {"cred", String(passkey.credential_id)},
-                    {"key", String(passkey.private_key)},
-                    {"created", base::NumberToString(passkey.created)}});
+                    {"created", base::NumberToString(passkey.created)},
+                    {"kek", String(passkey.kek_id)},
+                    {"wrapped", String(passkey.wrapped)}});
 }
 
-std::optional<Passkey> ParsePasskey(const std::vector<uint8_t>& data) {
-  auto fields = Parse(kPasskeyMagic, data);
-  if (!fields) {
+std::optional<Passkey> ParsePasskey(const std::string& identifier,
+                                    const std::vector<uint8_t>& data) {
+  auto parsed = Parse(data);
+  if (!parsed) {
     return std::nullopt;
   }
+  Fields& fields = parsed->second;
   Passkey passkey;
-  passkey.rp_id = Field(*fields, "rp");
-  passkey.rp_name = Field(*fields, "rpname");
-  passkey.user_id = Bytes(Field(*fields, "user"));
-  passkey.user_name = Field(*fields, "name");
-  passkey.display_name = Field(*fields, "display");
-  passkey.credential_id = Bytes(Field(*fields, "cred"));
-  passkey.private_key = Bytes(Field(*fields, "key"));
-  base::StringToInt64(Field(*fields, "created"), &passkey.created);
-  for (auto& field : *fields) {
-    std::fill(field.second.begin(), field.second.end(), 0);
+  if (parsed->first == kPasskeyMagicV1) {
+    passkey.format = 1;
+    passkey.private_key = Bytes(Field(fields, "key"));
+  } else if (parsed->first == kPasskeyMagicV2) {
+    passkey.format = 2;
+    passkey.kek_id = Bytes(Field(fields, "kek"));
+    passkey.wrapped = Bytes(Field(fields, "wrapped"));
+  } else {
+    WipeFields(fields);
+    return std::nullopt;
   }
+  passkey.identifier = identifier;
+  passkey.rp_id = Field(fields, "rp");
+  passkey.rp_name = Field(fields, "rpname");
+  passkey.user_id = Bytes(Field(fields, "user"));
+  passkey.user_name = Field(fields, "name");
+  passkey.display_name = Field(fields, "display");
+  passkey.credential_id = Bytes(Field(fields, "cred"));
+  base::StringToInt64(Field(fields, "created"), &passkey.created);
+  WipeFields(fields);
   if (passkey.rp_id.empty() || passkey.credential_id.empty() ||
-      passkey.private_key.empty()) {
+      (passkey.format == 1 && passkey.private_key.empty()) ||
+      (passkey.format == 2 &&
+       (passkey.kek_id.size() != kKekIdLength ||
+        passkey.wrapped.size() <= kNonceLength))) {
     return std::nullopt;
   }
   return passkey;
 }
 
 std::vector<uint8_t> SerializePin(const PinRecord& pin) {
-  return Serialize(kPinMagic, {{"salt", String(pin.salt)},
-                               {"iterations",
-                                base::NumberToString(pin.iterations)},
-                               {"hash", String(pin.hash)}});
+  DCHECK_EQ(pin.format, 2);
+  Fields fields = {{"kek", String(pin.kek_id)},
+                   {"gen", base::NumberToString(pin.generation)},
+                   {"kdf", "scrypt"},
+                   {"salt", String(pin.salt)},
+                   {"n", base::NumberToString(pin.n)},
+                   {"r", base::NumberToString(pin.r)},
+                   {"p", base::NumberToString(pin.p)},
+                   {"verifier", String(pin.verifier)}};
+  if (!pin.prev_kek.empty()) {
+    fields.emplace_back("prevkek", String(pin.prev_kek_id));
+    fields.emplace_back("prev", String(pin.prev_kek));
+  }
+  return Serialize(kPinMagicV2, fields);
 }
 
-std::optional<PinRecord> ParsePin(const std::vector<uint8_t>& data) {
-  auto fields = Parse(kPinMagic, data);
-  if (!fields) {
+std::optional<PinRecord> ParsePin(const std::string& identifier,
+                                  const std::vector<uint8_t>& data) {
+  auto parsed = Parse(data);
+  if (!parsed) {
     return std::nullopt;
   }
+  const Fields& fields = parsed->second;
   PinRecord pin;
-  pin.salt = Bytes(Field(*fields, "salt"));
-  pin.hash = Bytes(Field(*fields, "hash"));
-  unsigned iterations = 0;
-  if (!base::StringToUint(Field(*fields, "iterations"), &iterations) ||
-      iterations == 0 || pin.salt.empty() ||
-      pin.hash.size() != kPinHashLength) {
+  pin.identifier = identifier;
+  pin.salt = Bytes(Field(fields, "salt"));
+  if (parsed->first == kPinMagicV1 && identifier == kPinV1Identifier) {
+    pin.format = 1;
+    pin.hash = Bytes(Field(fields, "hash"));
+    unsigned iterations = 0;
+    if (!base::StringToUint(Field(fields, "iterations"), &iterations) ||
+        iterations == 0 || pin.salt.empty() ||
+        pin.hash.size() != kPinHashLength) {
+      return std::nullopt;
+    }
+    pin.iterations = iterations;
+    return pin;
+  }
+  if (parsed->first != kPinMagicV2 || Field(fields, "kdf") != "scrypt") {
     return std::nullopt;
   }
-  pin.iterations = iterations;
+  pin.format = 2;
+  pin.kek_id = Bytes(Field(fields, "kek"));
+  pin.generation = Number(fields, "gen");
+  pin.n = Number(fields, "n");
+  pin.r = Number(fields, "r");
+  pin.p = Number(fields, "p");
+  pin.verifier = Bytes(Field(fields, "verifier"));
+  pin.prev_kek_id = Bytes(Field(fields, "prevkek"));
+  pin.prev_kek = Bytes(Field(fields, "prev"));
+  if (pin.kek_id.size() != kKekIdLength ||
+      identifier != kPinPrefix + base::HexEncode(pin.kek_id) ||
+      pin.salt.empty() || pin.verifier.size() != kKeyLength || pin.n < 2 ||
+      pin.r == 0 || pin.p == 0) {
+    return std::nullopt;
+  }
   return pin;
 }
 
-std::vector<uint8_t> HashPin(const std::string& pin,
-                             const std::vector<uint8_t>& salt,
-                             uint32_t iterations) {
+// ---- Cryptography
+
+std::vector<uint8_t> HashPinV1(const std::string& pin,
+                               const PinRecord& record) {
   std::vector<uint8_t> out(kPinHashLength);
-  PKCS5_PBKDF2_HMAC(pin.data(), pin.size(), salt.data(), salt.size(),
-                    iterations, EVP_sha256(), out.size(), out.data());
+  PKCS5_PBKDF2_HMAC(pin.data(), pin.size(), record.salt.data(),
+                    record.salt.size(), record.iterations, EVP_sha256(),
+                    out.size(), out.data());
   return out;
 }
 
-// ---- Blocking work, on one sequence so KeyStore writes never interleave.
-
-scoped_refptr<base::SequencedTaskRunner> StoreTaskRunner() {
-  static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
-      base::ThreadPool::CreateSequencedTaskRunner(
-          {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
-           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN}));
-  return *runner;
+// The verifier and the KEK of `pin` under a format 2 `record`.
+bool DerivePinKeys(const std::string& pin,
+                   const PinRecord& record,
+                   Secret* verifier,
+                   Secret* kek) {
+  Secret stretched(kKeyLength);
+  if (!EVP_PBE_scrypt(pin.data(), pin.size(), record.salt.data(),
+                      record.salt.size(), record.n, record.r, record.p,
+                      kScryptMaxMemory, stretched.data(), stretched.size())) {
+    return false;
+  }
+  *verifier = Secret(kKeyLength);
+  *kek = Secret(kKeyLength);
+  return HKDF(verifier->data(), verifier->size(), EVP_sha256(),
+              stretched.data(), stretched.size(), record.kek_id.data(),
+              record.kek_id.size(),
+              reinterpret_cast<const uint8_t*>(kVerifierInfo),
+              sizeof(kVerifierInfo) - 1) &&
+         HKDF(kek->data(), kek->size(), EVP_sha256(), stretched.data(),
+              stretched.size(), record.kek_id.data(), record.kek_id.size(),
+              reinterpret_cast<const uint8_t*>(kKekInfo),
+              sizeof(kKekInfo) - 1);
 }
+
+void AppendLengthPrefixed(std::vector<uint8_t>* out,
+                          base::span<const uint8_t> bytes) {
+  const uint32_t size = static_cast<uint32_t>(bytes.size());
+  for (int i = 0; i < 4; ++i) {
+    out->push_back(static_cast<uint8_t>(size >> (8 * i)));
+  }
+  out->insert(out->end(), bytes.begin(), bytes.end());
+}
+
+// What a passkey's sealed key is bound to.
+std::vector<uint8_t> PasskeyAd(const Passkey& passkey) {
+  std::vector<uint8_t> ad;
+  AppendLengthPrefixed(&ad, base::as_byte_span(std::string_view(kPasskeyMagicV2)));
+  AppendLengthPrefixed(&ad, passkey.kek_id);
+  AppendLengthPrefixed(&ad, base::as_byte_span(passkey.rp_id));
+  AppendLengthPrefixed(&ad, passkey.credential_id);
+  AppendLengthPrefixed(&ad, passkey.user_id);
+  return ad;
+}
+
+std::vector<uint8_t> PrevKekAd(const PinRecord& record) {
+  std::vector<uint8_t> ad;
+  AppendLengthPrefixed(&ad, base::as_byte_span(std::string_view(kPrevKekAd)));
+  AppendLengthPrefixed(&ad, record.kek_id);
+  AppendLengthPrefixed(&ad, record.prev_kek_id);
+  return ad;
+}
+
+// nonce || AES-256-GCM(key, plaintext, ad) || tag, or empty on failure.
+std::vector<uint8_t> Seal(const Secret& key,
+                          base::span<const uint8_t> plaintext,
+                          base::span<const uint8_t> ad) {
+  bssl::ScopedEVP_AEAD_CTX ctx;
+  if (key.size() != kKeyLength ||
+      !EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_256_gcm(), key.data(),
+                         key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
+    return {};
+  }
+  std::vector<uint8_t> out(kNonceLength + plaintext.size() +
+                           EVP_AEAD_max_overhead(EVP_aead_aes_256_gcm()));
+  base::span<uint8_t> all(out);
+  crypto::RandBytes(all.first(kNonceLength));
+  base::span<uint8_t> sealed = all.subspan(kNonceLength);
+  size_t sealed_length = 0;
+  if (!EVP_AEAD_CTX_seal(ctx.get(), sealed.data(), &sealed_length,
+                         sealed.size(), all.data(), kNonceLength,
+                         plaintext.data(), plaintext.size(), ad.data(),
+                         ad.size())) {
+    return {};
+  }
+  out.resize(kNonceLength + sealed_length);
+  return out;
+}
+
+// The plaintext of Seal()'s output, or nothing if the key, the data or the
+// associated data is wrong.
+std::optional<Secret> Open(const Secret& key,
+                           base::span<const uint8_t> sealed,
+                           base::span<const uint8_t> ad) {
+  bssl::ScopedEVP_AEAD_CTX ctx;
+  if (key.size() != kKeyLength || sealed.size() <= kNonceLength ||
+      !EVP_AEAD_CTX_init(ctx.get(), EVP_aead_aes_256_gcm(), key.data(),
+                         key.size(), EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr)) {
+    return std::nullopt;
+  }
+  base::span<const uint8_t> nonce = sealed.first(kNonceLength);
+  base::span<const uint8_t> body = sealed.subspan(kNonceLength);
+  Secret out(body.size());
+  size_t length = 0;
+  if (!EVP_AEAD_CTX_open(ctx.get(), out.data(), &length, out.size(),
+                         nonce.data(), nonce.size(), body.data(), body.size(),
+                         ad.data(), ad.size())) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> plain(out.span().first(length).begin(),
+                             out.span().first(length).end());
+  return Secret(std::move(plain));
+}
+
+// ---- The keyring, read
 
 struct Snapshot {
   ui::HaikuKeyStoreResult result = ui::HaikuKeyStoreResult::kFailed;
-  std::vector<Passkey> passkeys;
-  std::optional<PinRecord> pin;
-};
+  std::vector<Passkey> records;  // every passkey record, both formats
+  std::vector<PinRecord> pins;   // every PIN record, both formats
 
-Snapshot ReadStore() {
-  Snapshot snapshot;
-  std::vector<ui::HaikuKeyStoreEntry> entries;
-  snapshot.result = ui::HaikuKeyStoreReadAll(ui::kHaikuPasskeyKeyring, &entries);
-  for (auto& entry : entries) {
-    if (entry.identifier == kPinIdentifier) {
-      snapshot.pin = ParsePin(entry.data);
-    } else if (base::StartsWith(entry.identifier, kPasskeyPrefix)) {
-      if (std::optional<Passkey> passkey = ParsePasskey(entry.data)) {
-        snapshot.passkeys.push_back(std::move(*passkey));
+  // The PIN record in force: the format 2 one with the highest gen, or the
+  // format 1 one.
+  const PinRecord* CurrentPin() const {
+    const PinRecord* current = nullptr;
+    for (const PinRecord& pin : pins) {
+      if (pin.format == 2 &&
+          (!current || current->format == 1 ||
+           pin.generation > current->generation)) {
+        current = &pin;
+      } else if (pin.format == 1 && !current) {
+        current = &pin;
       }
     }
-    std::fill(entry.data.begin(), entry.data.end(), 0);
+    return current;
+  }
+};
+
+// Whether the PIN in force opens `passkey`, and how.
+enum class Access { kClear, kCurrent, kPrevious, kNone };
+
+Access AccessOf(const Passkey& passkey, const PinRecord* current) {
+  if (passkey.format == 1) {
+    return Access::kClear;
+  }
+  if (!current || current->format != 2) {
+    return Access::kNone;
+  }
+  if (passkey.kek_id == current->kek_id) {
+    return Access::kCurrent;
+  }
+  if (!current->prev_kek_id.empty() &&
+      passkey.kek_id == current->prev_kek_id) {
+    return Access::kPrevious;
+  }
+  return Access::kNone;
+}
+
+int Rank(Access access) {
+  switch (access) {
+    case Access::kCurrent:
+      return 3;
+    case Access::kPrevious:
+      return 2;
+    case Access::kClear:
+      return 1;
+    case Access::kNone:
+      return 0;
+  }
+  return 0;
+}
+
+// One record per credential -- a credential can have two for a moment,
+// while it moves to a new KEK -- the one the current PIN opens most directly.
+std::vector<Passkey> Passkeys(const Snapshot& snapshot) {
+  const PinRecord* current = snapshot.CurrentPin();
+  std::vector<Passkey> out;
+  for (const Passkey& passkey : snapshot.records) {
+    auto it = std::ranges::find_if(out, [&](const Passkey& p) {
+      return p.credential_id == passkey.credential_id;
+    });
+    if (it == out.end()) {
+      out.push_back(passkey);
+    } else if (Rank(AccessOf(passkey, current)) >
+               Rank(AccessOf(*it, current))) {
+      *it = passkey;
+    }
+  }
+  return out;
+}
+
+// For the UI thread: no private key in the clear leaves the store sequence
+// before the PIN has been checked.
+Snapshot ReadStore(bool keep_clear_keys = false) {
+  Snapshot snapshot;
+  std::vector<ui::HaikuKeyStoreEntry> entries;
+  snapshot.result =
+      ui::HaikuKeyStoreReadAll(ui::kHaikuPasskeyKeyring, &entries);
+  for (auto& entry : entries) {
+    if (entry.identifier == kPinV1Identifier ||
+        base::StartsWith(entry.identifier, kPinPrefix)) {
+      if (std::optional<PinRecord> pin =
+              ParsePin(entry.identifier, entry.data)) {
+        snapshot.pins.push_back(std::move(*pin));
+      }
+    } else if (base::StartsWith(entry.identifier, kPasskeyPrefix)) {
+      if (std::optional<Passkey> passkey =
+              ParsePasskey(entry.identifier, entry.data)) {
+        if (!keep_clear_keys) {
+          Wipe(passkey->private_key);
+        }
+        snapshot.records.push_back(std::move(*passkey));
+      }
+    }
+    Wipe(entry.data);
   }
   return snapshot;
 }
+
+// ---- The PIN lock
 
 struct LockState {
   int failures = 0;
@@ -329,26 +703,46 @@ int LockedMinutes(const base::FilePath& file) {
   return 0;
 }
 
-struct VerifyResult {
+// The answer to a PIN, from the store sequence.
+struct PinResult {
+  ui::HaikuKeyStoreResult store = ui::HaikuKeyStoreResult::kOk;
   bool ok = false;
+  bool no_pin = false;  // there is no PIN record (any more)
   int tries_left = 0;
   int locked_minutes = 0;
 };
 
-VerifyResult VerifyPin(const base::FilePath& lock_file,
-                       const PinRecord& record,
-                       std::string pin) {
-  VerifyResult result;
+// Checks `pin` against `record`, counting wrong ones in `lock_file`. On
+// success, `kek` is the record's KEK (format 2) and stays empty (format 1).
+PinResult VerifyPin(const base::FilePath& lock_file,
+                    const PinRecord& record,
+                    const std::string& pin,
+                    Secret* kek) {
+  PinResult result;
   LockState state = ReadLockState(lock_file);
   const base::Time now = base::Time::Now();
   if (!state.locked_until.is_null() && state.locked_until > now) {
     result.locked_minutes = MinutesLeft(state.locked_until);
     return result;
   }
-  const std::vector<uint8_t> hash =
-      HashPin(pin, record.salt, record.iterations);
-  std::fill(pin.begin(), pin.end(), 0);
-  if (crypto::SecureMemEqual(hash, record.hash)) {
+  bool right = false;
+  if (record.format == 1) {
+    std::vector<uint8_t> hash = HashPinV1(pin, record);
+    right = crypto::SecureMemEqual(hash, record.hash);
+    Wipe(hash);
+  } else {
+    Secret verifier;
+    Secret key;
+    if (!DerivePinKeys(pin, record, &verifier, &key)) {
+      result.store = ui::HaikuKeyStoreResult::kFailed;
+      return result;
+    }
+    right = crypto::SecureMemEqual(verifier.span(), record.verifier);
+    if (right) {
+      *kek = std::move(key);
+    }
+  }
+  if (right) {
     WriteLockState(lock_file, LockState());
     result.ok = true;
     return result;
@@ -367,35 +761,370 @@ VerifyResult VerifyPin(const base::FilePath& lock_file,
   return result;
 }
 
-ui::HaikuKeyStoreResult SetPin(const base::FilePath& lock_file,
-                               std::string pin) {
+// A new format 2 PIN record for `pin`, `generation`, and its KEK. With
+// `previous_kek`, the record carries it (sealed) for passkeys still under
+// `previous`.
+std::optional<PinRecord> NewPinRecord(const std::string& pin,
+                                      uint64_t generation,
+                                      const PinRecord* previous,
+                                      const Secret* previous_kek,
+                                      Secret* kek) {
   PinRecord record;
-  record.salt = crypto::RandBytesAsVector(kPinSaltLength);
-  record.iterations = kPinIterations;
-  record.hash = HashPin(pin, record.salt, record.iterations);
-  std::fill(pin.begin(), pin.end(), 0);
-  const ui::HaikuKeyStoreResult result =
-      ui::HaikuKeyStoreAdd(ui::kHaikuPasskeyKeyring,
-                           ui::HaikuKeyPurpose::kGeneric, kPinIdentifier,
-                           std::string(), SerializePin(record));
-  if (result == ui::HaikuKeyStoreResult::kOk) {
-    WriteLockState(lock_file, LockState());
+  record.format = 2;
+  record.kek_id = crypto::RandBytesAsVector(kKekIdLength);
+  record.identifier = kPinPrefix + base::HexEncode(record.kek_id);
+  record.generation = generation;
+  record.salt = crypto::RandBytesAsVector(kSaltLength);
+  Secret verifier;
+  if (!DerivePinKeys(pin, record, &verifier, kek)) {
+    return std::nullopt;
+  }
+  record.verifier.assign(verifier.span().begin(), verifier.span().end());
+  if (previous && previous_kek && !previous_kek->empty()) {
+    record.prev_kek_id = previous->kek_id;
+    record.prev_kek = Seal(*kek, previous_kek->span(), PrevKekAd(record));
+    if (record.prev_kek.empty()) {
+      return std::nullopt;
+    }
+  }
+  return record;
+}
+
+ui::HaikuKeyStoreResult WritePin(const PinRecord& record) {
+  return ui::HaikuKeyStoreAdd(ui::kHaikuPasskeyKeyring,
+                              ui::HaikuKeyPurpose::kGeneric,
+                              record.identifier, std::string(),
+                              SerializePin(record));
+}
+
+// The keys a right PIN gives.
+struct Unlocked {
+  PinRecord pin;  // the record in force, format 2
+  Secret kek;
+  Secret prev_kek;  // empty unless pin.prev_kek_id names one
+};
+
+// `passkey`'s private key, in the clear.
+std::optional<Secret> OpenPasskey(const Passkey& passkey,
+                                  const Unlocked& keys) {
+  if (passkey.format == 1) {
+    return Secret(passkey.private_key);
+  }
+  const Secret* kek = nullptr;
+  if (passkey.kek_id == keys.pin.kek_id) {
+    kek = &keys.kek;
+  } else if (!keys.prev_kek.empty() &&
+             passkey.kek_id == keys.pin.prev_kek_id) {
+    kek = &keys.prev_kek;
+  }
+  if (!kek) {
+    return std::nullopt;
+  }
+  return Open(*kek, passkey.wrapped, PasskeyAd(passkey));
+}
+
+// Writes `passkey` sealed with `keys`' current KEK (format 2) under its
+// identifier for that KEK. `private_key` is the key in the clear.
+ui::HaikuKeyStoreResult WritePasskey(Passkey passkey,
+                                     const Secret& private_key,
+                                     const Unlocked& keys) {
+  passkey.format = 2;
+  Wipe(passkey.private_key);
+  passkey.kek_id = keys.pin.kek_id;
+  passkey.identifier = PasskeyIdentifier(passkey.credential_id, passkey.kek_id);
+  passkey.wrapped = Seal(keys.kek, private_key.span(), PasskeyAd(passkey));
+  if (passkey.wrapped.empty()) {
+    return ui::HaikuKeyStoreResult::kFailed;
+  }
+  return ui::HaikuKeyStoreAdd(ui::kHaikuPasskeyKeyring,
+                              ui::HaikuKeyPurpose::kWeb, passkey.identifier,
+                              passkey.rp_id, SerializePasskey(passkey));
+}
+
+// Moves every passkey the current KEK does not seal -- format 1 keys in the
+// clear, and keys under the previous KEK -- to the current one: each is
+// written anew before the old record is removed. Then removes the PIN
+// records that are no longer in force. Errors leave things as they are, for
+// the next time; nothing is lost either way.
+void Tidy(const Snapshot& snapshot, const Unlocked& keys) {
+  const PinRecord* current = &keys.pin;
+  for (const Passkey& passkey : snapshot.records) {
+    const Access access = AccessOf(passkey, current);
+    if (access == Access::kCurrent) {
+      continue;
+    }
+    if (access == Access::kNone) {
+      LOG(WARNING) << "[RCH] passkeys: " << passkey.identifier
+                   << " is sealed with a key no PIN record has";
+      continue;
+    }
+    const bool moved = std::ranges::any_of(
+        snapshot.records, [&](const Passkey& other) {
+          return other.credential_id == passkey.credential_id &&
+                 AccessOf(other, current) == Access::kCurrent;
+        });
+    if (!moved) {
+      std::optional<Secret> private_key = OpenPasskey(passkey, keys);
+      if (!private_key ||
+          WritePasskey(passkey, *private_key, keys) !=
+              ui::HaikuKeyStoreResult::kOk) {
+        LOG(WARNING) << "[RCH] passkeys: could not seal "
+                     << passkey.identifier << " again";
+        continue;
+      }
+    }
+    ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, passkey.identifier);
+  }
+  for (const PinRecord& pin : snapshot.pins) {
+    if (pin.identifier != keys.pin.identifier) {
+      ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, pin.identifier);
+    }
+  }
+}
+
+// Checks `pin` against the PIN in force and, when it is right, gives its
+// keys in `keys`. A format 1 PIN record is replaced here by a format 2 one
+// (written first; the old one goes in Tidy()). Then Tidy(): keys still in
+// the clear are sealed, and the clear ones removed.
+PinResult Unlock(const base::FilePath& lock_file,
+                 const std::string& pin,
+                 Snapshot* snapshot,
+                 Unlocked* keys) {
+  PinResult result;
+  *snapshot = ReadStore(/*keep_clear_keys=*/true);
+  if (snapshot->result != ui::HaikuKeyStoreResult::kOk) {
+    result.store = snapshot->result;
+    return result;
+  }
+  const PinRecord* current = snapshot->CurrentPin();
+  if (!current) {
+    result.no_pin = true;
+    return result;
+  }
+  Secret kek;
+  result = VerifyPin(lock_file, *current, pin, &kek);
+  if (!result.ok) {
+    return result;
+  }
+  if (current->format == 1) {
+    std::optional<PinRecord> record =
+        NewPinRecord(pin, /*generation=*/1, nullptr, nullptr, &keys->kek);
+    if (!record) {
+      result.ok = false;
+      result.store = ui::HaikuKeyStoreResult::kFailed;
+      return result;
+    }
+    result.store = WritePin(*record);
+    if (result.store != ui::HaikuKeyStoreResult::kOk) {
+      result.ok = false;
+      return result;
+    }
+    LOG(WARNING) << "[RCH] passkeys: PIN record moved to format 2";
+    keys->pin = std::move(*record);
+  } else {
+    keys->pin = *current;
+    keys->kek = std::move(kek);
+    if (!current->prev_kek.empty()) {
+      if (std::optional<Secret> prev =
+              Open(keys->kek, current->prev_kek, PrevKekAd(*current))) {
+        keys->prev_kek = std::move(*prev);
+      }
+    }
+  }
+  Tidy(*snapshot, *keys);
+  return result;
+}
+
+// Removes every record of the credentials in `replaced`, under any KEK.
+void RemoveReplaced(const Snapshot& snapshot,
+                    const std::vector<std::vector<uint8_t>>& replaced,
+                    const std::string& keep) {
+  for (const Passkey& passkey : snapshot.records) {
+    if (passkey.identifier != keep &&
+        std::ranges::find(replaced, passkey.credential_id) != replaced.end()) {
+      ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, passkey.identifier);
+    }
+  }
+}
+
+// ---- Blocking work, on one sequence so KeyStore writes never interleave.
+
+scoped_refptr<base::SequencedTaskRunner> StoreTaskRunner() {
+  static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
+      base::ThreadPool::CreateSequencedTaskRunner(
+          {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
+           base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN}));
+  return *runner;
+}
+
+// create(), the first passkey: sets `pin` as the PIN, and saves `passkey`
+// (its private key in the clear) sealed with it, after removing any other
+// passkey of the same site for the same user.
+PinResult SetPinAndSave(const base::FilePath& lock_file,
+                        std::string pin,
+                        Passkey passkey,
+                        std::vector<std::vector<uint8_t>> replaced) {
+  PinResult result;
+  Secret private_key(std::move(passkey.private_key));
+  Snapshot snapshot = ReadStore();
+  if (snapshot.result != ui::HaikuKeyStoreResult::kOk) {
+    Wipe(pin);
+    result.store = snapshot.result;
+    return result;
+  }
+  if (snapshot.CurrentPin()) {
+    // Another request set a PIN since this one looked; a second PIN would
+    // leave the passkeys saved under that one unreadable.
+    Wipe(pin);
+    result.store = ui::HaikuKeyStoreResult::kFailed;
+    return result;
+  }
+  uint64_t generation = 0;
+  for (const PinRecord& record : snapshot.pins) {
+    generation = std::max(generation, record.generation);
+  }
+  Unlocked keys;
+  std::optional<PinRecord> record =
+      NewPinRecord(pin, generation + 1, nullptr, nullptr, &keys.kek);
+  Wipe(pin);
+  if (!record) {
+    result.store = ui::HaikuKeyStoreResult::kFailed;
+    return result;
+  }
+  keys.pin = std::move(*record);
+  result.store = WritePin(keys.pin);
+  if (result.store != ui::HaikuKeyStoreResult::kOk) {
+    return result;
+  }
+  WriteLockState(lock_file, LockState());
+  result.store = WritePasskey(passkey, private_key, keys);
+  if (result.store != ui::HaikuKeyStoreResult::kOk) {
+    return result;
+  }
+  RemoveReplaced(snapshot, replaced,
+                 PasskeyIdentifier(passkey.credential_id, keys.pin.kek_id));
+  for (const PinRecord& stale : snapshot.pins) {
+    ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, stale.identifier);
+  }
+  result.ok = true;
+  return result;
+}
+
+// create(): checks `pin`, and saves `passkey` sealed with its KEK.
+PinResult UnlockAndSave(const base::FilePath& lock_file,
+                        std::string pin,
+                        Passkey passkey,
+                        std::vector<std::vector<uint8_t>> replaced) {
+  Secret private_key(std::move(passkey.private_key));
+  Snapshot snapshot;
+  Unlocked keys;
+  PinResult result = Unlock(lock_file, pin, &snapshot, &keys);
+  Wipe(pin);
+  if (!result.ok) {
+    return result;
+  }
+  result.store = WritePasskey(passkey, private_key, keys);
+  if (result.store != ui::HaikuKeyStoreResult::kOk) {
+    result.ok = false;
+    return result;
+  }
+  RemoveReplaced(snapshot, replaced,
+                 PasskeyIdentifier(passkey.credential_id, keys.pin.kek_id));
+  return result;
+}
+
+struct GetResult {
+  PinResult pin;
+  Secret private_key;  // PKCS#8, when pin.ok
+};
+
+// get(): checks `pin`, and opens the private key of `credential_id`.
+GetResult UnlockForGet(const base::FilePath& lock_file,
+                       std::string pin,
+                       std::vector<uint8_t> credential_id) {
+  GetResult result;
+  Snapshot snapshot;
+  Unlocked keys;
+  result.pin = Unlock(lock_file, pin, &snapshot, &keys);
+  Wipe(pin);
+  if (!result.pin.ok) {
+    return result;
+  }
+  for (const Passkey& passkey : Passkeys(snapshot)) {
+    if (passkey.credential_id != credential_id) {
+      continue;
+    }
+    if (std::optional<Secret> key = OpenPasskey(passkey, keys)) {
+      result.private_key = std::move(*key);
+    }
+    break;
+  }
+  if (result.private_key.empty()) {
+    result.pin.ok = false;
+    result.pin.store = ui::HaikuKeyStoreResult::kFailed;
   }
   return result;
 }
 
-// Saves `passkey`, after removing any other passkey of the same site for the
-// same user: a site registering a user again replaces the old credential.
-ui::HaikuKeyStoreResult SavePasskey(Passkey passkey,
-                                    std::vector<std::string> replaced) {
-  ui::HaikuKeyStoreResult result = ui::HaikuKeyStoreAdd(
-      ui::kHaikuPasskeyKeyring, ui::HaikuKeyPurpose::kWeb,
-      passkey.Identifier(), passkey.rp_id, SerializePasskey(passkey));
-  if (result != ui::HaikuKeyStoreResult::kOk) {
+// Menu -> Passkeys... -> Change PIN...: checks `current_pin`, then seals
+// every passkey again under a new PIN record for `new_pin`. The new record is
+// written first and keeps the old KEK, so a crash part-way leaves each
+// passkey readable with the new PIN.
+PinResult ChangePin(const base::FilePath& lock_file,
+                    std::string current_pin,
+                    std::string new_pin) {
+  Snapshot snapshot;
+  Unlocked old_keys;
+  PinResult result = Unlock(lock_file, current_pin, &snapshot, &old_keys);
+  Wipe(current_pin);
+  if (!result.ok) {
+    Wipe(new_pin);
     return result;
   }
-  for (const std::string& identifier : replaced) {
-    ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, identifier);
+  // Unlock() moved everything it could to the current KEK; read again.
+  snapshot = ReadStore(/*keep_clear_keys=*/true);
+  if (snapshot.result != ui::HaikuKeyStoreResult::kOk) {
+    Wipe(new_pin);
+    result.ok = false;
+    result.store = snapshot.result;
+    return result;
+  }
+  Unlocked new_keys;
+  std::optional<PinRecord> record =
+      NewPinRecord(new_pin, old_keys.pin.generation + 1, &old_keys.pin,
+                   &old_keys.kek, &new_keys.kek);
+  Wipe(new_pin);
+  if (!record) {
+    result.ok = false;
+    result.store = ui::HaikuKeyStoreResult::kFailed;
+    return result;
+  }
+  new_keys.pin = std::move(*record);
+  result.store = WritePin(new_keys.pin);
+  if (result.store != ui::HaikuKeyStoreResult::kOk) {
+    result.ok = false;
+    return result;
+  }
+  // From here on the new PIN is the one in force.
+  for (const Passkey& passkey : snapshot.records) {
+    std::optional<Secret> private_key = OpenPasskey(passkey, old_keys);
+    if (!private_key) {
+      LOG(WARNING) << "[RCH] passkeys: " << passkey.identifier
+                   << " could not be opened to change the PIN";
+      continue;
+    }
+    if (WritePasskey(passkey, *private_key, new_keys) ==
+        ui::HaikuKeyStoreResult::kOk) {
+      ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, passkey.identifier);
+    } else {
+      // Left under the old KEK, which the new record carries; the next PIN
+      // entry moves it.
+      LOG(WARNING) << "[RCH] passkeys: " << passkey.identifier
+                   << " still under the previous PIN";
+    }
+  }
+  for (const PinRecord& pin : snapshot.pins) {
+    ui::HaikuKeyStoreRemove(ui::kHaikuPasskeyKeyring, pin.identifier);
   }
   return result;
 }
@@ -476,14 +1205,13 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
       const device::CtapGetAssertionOptions& options,
       GetPlatformCredentialInfoForRequestCallback callback) override {
     StoreTaskRunner()->PostTaskAndReplyWithResult(
-        FROM_HERE, base::BindOnce(&ReadStore),
+        FROM_HERE, base::BindOnce(&ReadStore, false),
         base::BindOnce(
             [](device::CtapGetAssertionRequest request,
                GetPlatformCredentialInfoForRequestCallback callback,
                Snapshot snapshot) {
               std::vector<device::DiscoverableCredentialMetadata> creds;
-              for (const Passkey& passkey :
-                   Matching(snapshot.passkeys, request)) {
+              for (const Passkey& passkey : Matching(snapshot, request)) {
                 creds.emplace_back(
                     device::AuthenticatorType::kOther, passkey.rp_id,
                     passkey.credential_id,
@@ -523,12 +1251,15 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
   }
 
  private:
+  // The passkeys for this request that the PIN in force can open.
   static std::vector<Passkey> Matching(
-      const std::vector<Passkey>& passkeys,
+      const Snapshot& snapshot,
       const device::CtapGetAssertionRequest& request) {
+    const PinRecord* current = snapshot.CurrentPin();
     std::vector<Passkey> out;
-    for (const Passkey& passkey : passkeys) {
-      if (passkey.rp_id != request.rp_id) {
+    for (const Passkey& passkey : Passkeys(snapshot)) {
+      if (passkey.rp_id != request.rp_id ||
+          AccessOf(passkey, current) == Access::kNone) {
         continue;
       }
       if (!request.allow_list.empty() &&
@@ -551,15 +1282,15 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
   void ClearRequest() {
     make_request_.reset();
     make_callback_.Reset();
+    replaced_.clear();
     get_request_.reset();
     get_callback_.Reset();
     candidates_.clear();
-    pin_.reset();
   }
 
   void ReadStoreThen(base::OnceCallback<void(Snapshot)> next) {
     StoreTaskRunner()->PostTaskAndReplyWithResult(
-        FROM_HERE, base::BindOnce(&ReadStore), std::move(next));
+        FROM_HERE, base::BindOnce(&ReadStore, false), std::move(next));
   }
 
   const std::string& RpId() const {
@@ -629,6 +1360,26 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
                               get_status));
   }
 
+  // A wrong PIN is asked again, a locked one or a keystore error is a
+  // notice and NotAllowedError. True when `result` is a right PIN.
+  bool HandlePinResult(const PinResult& result) {
+    if (result.ok) {
+      return true;
+    }
+    if (result.store != ui::HaikuKeyStoreResult::kOk) {
+      NoticeThenFail(NoticeFor(result.store));
+    } else if (result.no_pin) {
+      // The PIN record went away under us (the Passkeys window).
+      NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kFailed);
+    } else if (result.locked_minutes > 0) {
+      NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kLocked,
+                     result.locked_minutes);
+    } else {
+      AskPinUnlessLocked(/*wrong_pin=*/true, result.tries_left, 0);
+    }
+    return false;
+  }
+
   // ---- create()
 
   void OnMakeStore(Snapshot snapshot) {
@@ -649,7 +1400,7 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
       Fail(MakeCredentialStatus::kNoCommonAlgorithms);
       return;
     }
-    for (const Passkey& passkey : snapshot.passkeys) {
+    for (const Passkey& passkey : Passkeys(snapshot)) {
       if (passkey.rp_id != request.rp.id) {
         continue;
       }
@@ -663,14 +1414,13 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
         return;
       }
       if (passkey.user_id == request.user.id) {
-        replaced_.push_back(passkey.Identifier());
+        replaced_.push_back(passkey.credential_id);
       }
     }
-    if (!snapshot.pin) {
+    if (!snapshot.CurrentPin()) {
       AskNewPin();
       return;
     }
-    pin_ = std::move(snapshot.pin);
     AskPin(/*wrong_pin=*/false, 0);
   }
 
@@ -686,22 +1436,25 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
   void OnNewPin(bool accepted, std::string pin, int) {
     prompt_id_ = 0;
     if (!accepted) {
+      Wipe(pin);
       Fail();
       return;
     }
-    StoreTaskRunner()->PostTaskAndReplyWithResult(
-        FROM_HERE, base::BindOnce(&SetPin, lock_file_, std::move(pin)),
-        base::BindOnce(&HaikuPasskeyAuthenticator::OnPinSet,
-                       weak_factory_.GetWeakPtr()));
-  }
-
-  void OnPinSet(ui::HaikuKeyStoreResult result) {
-    if (result != ui::HaikuKeyStoreResult::kOk) {
-      NoticeThenFail(NoticeFor(result));
+    // Setting the PIN just now is the user verification.
+    Passkey passkey;
+    std::optional<device::AuthenticatorMakeCredentialResponse> response =
+        NewCredential(&passkey);
+    if (!response) {
+      Wipe(pin);
+      NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kFailed);
       return;
     }
-    // Setting the PIN just now is the user verification.
-    CreatePasskey(0);
+    StoreTaskRunner()->PostTaskAndReplyWithResult(
+        FROM_HERE,
+        base::BindOnce(&SetPinAndSave, lock_file_, std::move(pin),
+                       std::move(passkey), replaced_),
+        base::BindOnce(&HaikuPasskeyAuthenticator::OnSaved,
+                       weak_factory_.GetWeakPtr(), std::move(*response)));
   }
 
   // ---- The PIN, for both create() and get()
@@ -739,57 +1492,65 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
 
   void OnPin(bool accepted, std::string pin, int account) {
     prompt_id_ = 0;
-    if (!accepted || !pin_) {
+    if (!accepted) {
+      Wipe(pin);
       Fail();
       return;
     }
+    if (make_request_) {
+      Passkey passkey;
+      std::optional<device::AuthenticatorMakeCredentialResponse> response =
+          NewCredential(&passkey);
+      if (!response) {
+        Wipe(pin);
+        NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kFailed);
+        return;
+      }
+      StoreTaskRunner()->PostTaskAndReplyWithResult(
+          FROM_HERE,
+          base::BindOnce(&UnlockAndSave, lock_file_, std::move(pin),
+                         std::move(passkey), replaced_),
+          base::BindOnce(&HaikuPasskeyAuthenticator::OnSaved,
+                         weak_factory_.GetWeakPtr(), std::move(*response)));
+      return;
+    }
+    if (account < 0 || static_cast<size_t>(account) >= candidates_.size()) {
+      account = 0;
+    }
     StoreTaskRunner()->PostTaskAndReplyWithResult(
-        FROM_HERE, base::BindOnce(&VerifyPin, lock_file_, *pin_, std::move(pin)),
-        base::BindOnce(&HaikuPasskeyAuthenticator::OnPinChecked,
+        FROM_HERE,
+        base::BindOnce(&UnlockForGet, lock_file_, std::move(pin),
+                       candidates_[account].credential_id),
+        base::BindOnce(&HaikuPasskeyAuthenticator::OnUnlockedForGet,
                        weak_factory_.GetWeakPtr(), account));
   }
 
-  void OnPinChecked(int account, VerifyResult result) {
-    if (result.ok) {
-      if (make_request_) {
-        CreatePasskey(account);
-      } else {
-        Sign(account);
-      }
-      return;
-    }
-    if (result.locked_minutes > 0) {
-      NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kLocked,
-                     result.locked_minutes);
-      return;
-    }
-    AskPinUnlessLocked(/*wrong_pin=*/true, result.tries_left, 0);
-  }
-
-  void CreatePasskey(int) {
+  // A new key pair for make_request_: the passkey to save (its private key
+  // in the clear, for the store sequence to seal) and the response to give
+  // once it is saved.
+  std::optional<device::AuthenticatorMakeCredentialResponse> NewCredential(
+      Passkey* passkey) {
     const device::CtapMakeCredentialRequest& request = *make_request_;
     crypto::keypair::PrivateKey key =
         crypto::keypair::PrivateKey::GenerateEcP256();
-    Passkey passkey;
-    passkey.rp_id = request.rp.id;
-    passkey.rp_name = request.rp.name.value_or("");
-    passkey.user_id = request.user.id;
-    passkey.user_name = request.user.name.value_or("");
-    passkey.display_name = request.user.display_name.value_or("");
-    passkey.credential_id = crypto::RandBytesAsVector(kCredentialIdLength);
-    passkey.private_key = key.ToPrivateKeyInfo();
-    passkey.created =
+    passkey->rp_id = request.rp.id;
+    passkey->rp_name = request.rp.name.value_or("");
+    passkey->user_id = request.user.id;
+    passkey->user_name = request.user.name.value_or("");
+    passkey->display_name = request.user.display_name.value_or("");
+    passkey->credential_id = crypto::RandBytesAsVector(kCredentialIdLength);
+    passkey->private_key = key.ToPrivateKeyInfo();
+    passkey->created =
         static_cast<int64_t>(base::Time::Now().InSecondsFSinceUnixEpoch());
 
     std::unique_ptr<device::PublicKey> public_key =
         device::PublicKey::FromRawP256UncompressedPoint(
             kEs256, key.ToUncompressedX962Point());
     if (!public_key) {
-      NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kFailed);
-      return;
+      return std::nullopt;
     }
     device::AttestedCredentialData credential_data(
-        kAaguid, passkey.credential_id, std::move(public_key));
+        kAaguid, passkey->credential_id, std::move(public_key));
     device::AuthenticatorData authenticator_data(
         crypto::hash::Sha256(request.rp.id), /*user_present=*/true,
         /*user_verified=*/true, /*backup_eligible=*/false,
@@ -803,18 +1564,12 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
     response.transports.emplace();
     response.transports->insert(device::FidoTransportProtocol::kInternal);
     response.is_resident_key = true;
-
-    StoreTaskRunner()->PostTaskAndReplyWithResult(
-        FROM_HERE,
-        base::BindOnce(&SavePasskey, std::move(passkey), std::move(replaced_)),
-        base::BindOnce(&HaikuPasskeyAuthenticator::OnSaved,
-                       weak_factory_.GetWeakPtr(), std::move(response)));
+    return response;
   }
 
   void OnSaved(device::AuthenticatorMakeCredentialResponse response,
-               ui::HaikuKeyStoreResult result) {
-    if (result != ui::HaikuKeyStoreResult::kOk) {
-      NoticeThenFail(NoticeFor(result));
+               PinResult result) {
+    if (!HandlePinResult(result)) {
       return;
     }
     auto callback = std::move(make_callback_);
@@ -835,7 +1590,7 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
       NoticeThenFail(NoticeFor(snapshot.result));
       return;
     }
-    candidates_ = Matching(snapshot.passkeys, *get_request_);
+    candidates_ = Matching(snapshot, *get_request_);
     if (candidates_.empty()) {
       NoticeThenFail(
           ui::HaikuPasskeyPrompt::Kind::kNoPasskey, 0,
@@ -843,25 +1598,28 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
           GetAssertionStatus::kUserConsentButCredentialNotRecognized);
       return;
     }
-    if (!snapshot.pin) {
+    if (!snapshot.CurrentPin()) {
       // Passkeys without a PIN: the PIN record was removed by something
       // other than the Passkeys window (which deletes both). Setting a new
       // PIN here would let anyone use them.
       NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kFailed);
       return;
     }
-    pin_ = std::move(snapshot.pin);
     AskPin(/*wrong_pin=*/false, 0);
   }
 
-  void Sign(int account) {
-    if (account < 0 || static_cast<size_t>(account) >= candidates_.size()) {
-      account = 0;
+  void OnUnlockedForGet(int account, GetResult result) {
+    if (!HandlePinResult(result.pin)) {
+      return;
     }
+    Sign(account, result.private_key);
+  }
+
+  void Sign(int account, const Secret& private_key) {
     const Passkey& passkey = candidates_[account];
     const device::CtapGetAssertionRequest& request = *get_request_;
     std::optional<crypto::keypair::PrivateKey> key =
-        crypto::keypair::PrivateKey::FromPrivateKeyInfo(passkey.private_key);
+        crypto::keypair::PrivateKey::FromPrivateKeyInfo(private_key.span());
     if (!key || !key->IsEc()) {
       NoticeThenFail(ui::HaikuPasskeyPrompt::Kind::kFailed);
       return;
@@ -907,17 +1665,136 @@ class HaikuPasskeyAuthenticator : public device::FidoAuthenticator {
 
   std::optional<device::CtapMakeCredentialRequest> make_request_;
   MakeCredentialCallback make_callback_;
-  std::vector<std::string> replaced_;
+  // Credentials of this site and user that a new passkey replaces.
+  std::vector<std::vector<uint8_t>> replaced_;
   std::optional<device::CtapGetAssertionRequest> get_request_;
   GetAssertionCallback get_callback_;
   std::vector<Passkey> candidates_;
-  std::optional<PinRecord> pin_;
 
   // Invalidated by Cancel(): replies to work in flight are dropped.
   base::WeakPtrFactory<HaikuPasskeyAuthenticator> weak_factory_{this};
   // For GetWeakPtr(), which outlives a Cancel().
   base::WeakPtrFactory<HaikuPasskeyAuthenticator> self_factory_{this};
 };
+
+// ---- Change PIN... (Menu -> Passkeys...)
+
+class PinChanger {
+ public:
+  static PinChanger& Get() {
+    static base::NoDestructor<PinChanger> changer;
+    return *changer;
+  }
+
+  void Start() {
+    if (prompt_id_ != 0 || busy_) {
+      return;  // one at a time
+    }
+    ShellContentBrowserClient* client = ShellContentBrowserClient::Get();
+    if (!client || !client->browser_context()) {
+      return;
+    }
+    lock_file_ = client->browser_context()->GetPath().Append(kLockFileName);
+    busy_ = true;
+    StoreTaskRunner()->PostTaskAndReplyWithResult(
+        FROM_HERE, base::BindOnce(&ReadStore, false),
+        base::BindOnce(&PinChanger::OnStore, weak_factory_.GetWeakPtr()));
+  }
+
+ private:
+  friend class base::NoDestructor<PinChanger>;
+  PinChanger() = default;
+
+  void OnStore(Snapshot snapshot) {
+    if (snapshot.result != ui::HaikuKeyStoreResult::kOk) {
+      Notice(NoticeFor(snapshot.result));
+      return;
+    }
+    if (!snapshot.CurrentPin()) {
+      Notice(ui::HaikuPasskeyPrompt::Kind::kNoPin);
+      return;
+    }
+    Ask(false, 0);
+  }
+
+  void Ask(bool wrong_pin, int tries_left) {
+    StoreTaskRunner()->PostTaskAndReplyWithResult(
+        FROM_HERE, base::BindOnce(&LockedMinutes, lock_file_),
+        base::BindOnce(&PinChanger::AskUnlessLocked,
+                       weak_factory_.GetWeakPtr(), wrong_pin, tries_left));
+  }
+
+  void AskUnlessLocked(bool wrong_pin, int tries_left, int locked_minutes) {
+    if (locked_minutes > 0) {
+      Notice(ui::HaikuPasskeyPrompt::Kind::kLocked, locked_minutes);
+      return;
+    }
+    ui::HaikuPasskeyPrompt prompt;
+    prompt.kind = ui::HaikuPasskeyPrompt::Kind::kChangePin;
+    prompt.min_pin_length = kMinPinLength;
+    prompt.wrong_pin = wrong_pin;
+    prompt.tries_left = tries_left;
+    prompt_id_ = ui::HaikuPasskeyPromptShow(
+        prompt,
+        base::BindOnce(&PinChanger::OnAnswer, weak_factory_.GetWeakPtr()));
+  }
+
+  void OnAnswer(bool accepted, std::string pins, int current_length) {
+    prompt_id_ = 0;
+    if (!accepted || current_length <= 0 ||
+        static_cast<size_t>(current_length) >= pins.size()) {
+      Wipe(pins);
+      busy_ = false;
+      return;
+    }
+    std::string current = pins.substr(0, current_length);
+    std::string new_pin = pins.substr(current_length);
+    Wipe(pins);
+    StoreTaskRunner()->PostTaskAndReplyWithResult(
+        FROM_HERE,
+        base::BindOnce(&ChangePin, lock_file_, std::move(current),
+                       std::move(new_pin)),
+        base::BindOnce(&PinChanger::OnChanged, weak_factory_.GetWeakPtr()));
+  }
+
+  void OnChanged(PinResult result) {
+    if (result.ok) {
+      Notice(ui::HaikuPasskeyPrompt::Kind::kPinChanged);
+    } else if (result.store != ui::HaikuKeyStoreResult::kOk) {
+      Notice(NoticeFor(result.store));
+    } else if (result.no_pin) {
+      Notice(ui::HaikuPasskeyPrompt::Kind::kNoPin);
+    } else if (result.locked_minutes > 0) {
+      Notice(ui::HaikuPasskeyPrompt::Kind::kLocked, result.locked_minutes);
+    } else {
+      AskUnlessLocked(/*wrong_pin=*/true, result.tries_left, 0);
+    }
+  }
+
+  void Notice(ui::HaikuPasskeyPrompt::Kind kind, int minutes = 0) {
+    ui::HaikuPasskeyPrompt prompt;
+    prompt.kind = kind;
+    prompt.minutes = minutes;
+    prompt_id_ = ui::HaikuPasskeyPromptShow(
+        prompt, base::BindOnce(
+                    [](base::WeakPtr<PinChanger> self, bool, std::string, int) {
+                      if (self) {
+                        self->prompt_id_ = 0;
+                        self->busy_ = false;
+                      }
+                    },
+                    weak_factory_.GetWeakPtr()));
+  }
+
+  base::FilePath lock_file_;
+  int prompt_id_ = 0;
+  bool busy_ = false;
+  base::WeakPtrFactory<PinChanger> weak_factory_{this};
+};
+
+void OnChangePinRequested() {
+  PinChanger::Get().Start();
+}
 
 class HaikuPasskeyDiscovery : public device::FidoDiscoveryBase {
  public:
@@ -948,6 +1825,11 @@ class HaikuPasskeyDiscovery : public device::FidoDiscoveryBase {
 };
 
 }  // namespace
+
+void HaikuPasskeysInit() {
+  ui::HaikuPasskeySetChangePinCallback(
+      base::BindRepeating(&OnChangePinRequested));
+}
 
 HaikuPasskeyRequestDelegate::HaikuPasskeyRequestDelegate(
     const base::FilePath& profile_dir)

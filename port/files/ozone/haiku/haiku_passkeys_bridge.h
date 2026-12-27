@@ -65,6 +65,12 @@ struct HaikuPasskeyPrompt {
     kLocked,     // notice: too many wrong PINs; `minutes` to wait
     kFailed,     // notice: the KeyStore could not be used
     kDenied,     // notice: access to the keyring was disallowed
+    // The current PIN and a new one, twice (Menu -> Passkeys... -> Change
+    // PIN...). The callback's `pin` is the current PIN followed by the new
+    // one, and `account` the length of the current one.
+    kChangePin,
+    kPinChanged,  // notice: the PIN was changed
+    kNoPin,       // notice: no PIN has been set yet
   };
 
   HaikuPasskeyPrompt();
@@ -93,6 +99,10 @@ int HaikuPasskeyPromptShow(const HaikuPasskeyPrompt& prompt,
 // Closes the dialog without running its callback. An id that is gone is
 // ignored.
 void HaikuPasskeyPromptClose(int id);
+
+// "Change PIN..." in the Passkeys window: `callback` runs on the thread that
+// set it. Until it is set the button is off.
+void HaikuPasskeySetChangePinCallback(base::RepeatingClosure callback);
 
 }  // namespace ui
 

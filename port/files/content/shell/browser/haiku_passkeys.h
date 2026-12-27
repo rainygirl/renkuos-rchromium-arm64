@@ -13,8 +13,10 @@
 // macOS Touch ID authenticator: discoverable ES256 (P-256) credentials with
 // "none" attestation, the private keys in the Haiku KeyStore (keyring "R
 // Chromium passkeys"), and user verification by an R Chromium PIN asked for
-// in a native dialog each time a passkey is made or used. Only a salted
-// PBKDF2 hash of the PIN is kept.
+// in a native dialog each time a passkey is made or used. Each private key
+// is sealed (AES-256-GCM) with a key derived from the PIN, which is never
+// kept; only a verifier derived from it is (haiku_passkeys.cc, "What is in
+// the keyring").
 //
 // Everything runs in the browser process: the renderer never sees a key.
 
@@ -34,6 +36,9 @@ class FidoDiscoveryBase;
 }  // namespace device
 
 namespace content {
+
+// Wires Menu -> Passkeys... -> Change PIN... to this file. UI thread, once.
+void HaikuPasskeysInit();
 
 // One per WebAuthn request (ShellContentBrowserClient hands it out). Adds the
 // passkey authenticator to the request, and makes a request that nothing can

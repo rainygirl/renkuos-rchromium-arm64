@@ -327,6 +327,12 @@ enum {
   kShimPasskeyLocked = 5,    // notice: too many wrong PINs, `minutes` to wait
   kShimPasskeyFailed = 6,    // notice: the KeyStore could not be used
   kShimPasskeyDenied = 7,    // notice: keyring access was disallowed
+  // The current PIN and a new one, entered twice (Menu -> Passkeys... ->
+  // Change PIN...). The handler's `pin` is the current PIN followed by the
+  // new one, and `account` the length in bytes of the current one.
+  kShimPasskeyChangePin = 8,
+  kShimPasskeyPinChanged = 9,  // notice: the PIN was changed
+  kShimPasskeyNoPin = 10,      // notice: no PIN has been set yet
 };
 struct PasskeyPrompt {
   int kind;
@@ -355,6 +361,12 @@ void HaikuShimPasskeyPrompt(int prompt_id,
                             PasskeyPromptHandler handler);
 // Closes the dialog without calling its handler (the request went away).
 void HaikuShimPasskeyPromptClose(int prompt_id);
+
+// "Change PIN..." in the Passkeys window: `handler` runs on that window's
+// thread, and Chromium then asks with a kShimPasskeyChangePin dialog. The
+// button is off until a handler is set.
+typedef void (*PasskeyChangePinHandler)();
+void HaikuShimSetPasskeyChangePinHandler(PasskeyChangePinHandler handler);
 
 }  // extern "C"
 

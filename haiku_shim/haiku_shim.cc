@@ -3394,14 +3394,39 @@ class PasskeyWindow : public BWindow {
     switch (kind_) {
       case kShimPasskeySetPin:
         heading = Tr("Set a passkey PIN", "패스키 PIN 설정");
-        text = Fill(Tr("R Chromium keeps passkeys on this computer and asks "
-                       "for a PIN each time one is made or used. Choose a "
-                       "PIN of at least %1 characters (letters or digits) "
-                       "and enter it twice.",
-                       "R Chromium은 패스키를 이 컴퓨터에 저장하고, 패스키를 "
-                       "만들거나 쓸 때마다 PIN을 묻습니다. %1자 이상(숫자나 "
-                       "문자)의 PIN을 정해 두 번 입력하세요."),
+        text = Fill(Tr("R Chromium keeps passkeys on this computer, "
+                       "encrypted with a PIN, and asks for it each time one "
+                       "is made or used. Choose a PIN of at least %1 "
+                       "characters (letters or digits) and enter it twice.",
+                       "R Chromium은 패스키를 PIN으로 암호화해 이 컴퓨터에 "
+                       "저장하고, 패스키를 만들거나 쓸 때마다 PIN을 묻습니다. "
+                       "%1자 이상(숫자나 문자)의 PIN을 정해 두 번 입력하세요."),
                     std::to_string(min_pin_length_));
+        break;
+      case kShimPasskeyChangePin:
+        heading = Tr("Change the passkey PIN", "패스키 PIN 변경");
+        text = Fill(Tr("Enter the current R Chromium PIN, then a new one of "
+                       "at least %1 characters, twice. Every saved passkey "
+                       "is encrypted again with the new PIN.",
+                       "현재 R Chromium PIN을 입력한 다음, %1자 이상의 새 "
+                       "PIN을 두 번 입력하세요. 저장된 패스키는 모두 새 "
+                       "PIN으로 다시 암호화됩니다."),
+                    std::to_string(min_pin_length_));
+        break;
+      case kShimPasskeyPinChanged:
+        notice = true;
+        heading = Tr("PIN changed", "PIN 변경됨");
+        text = Tr("Your passkeys are now encrypted with the new R Chromium "
+                  "PIN. Use it from now on.",
+                  "패스키가 새 R Chromium PIN으로 암호화되었습니다. 앞으로는 "
+                  "새 PIN을 쓰세요.");
+        break;
+      case kShimPasskeyNoPin:
+        notice = true;
+        heading = Tr("No PIN yet", "아직 PIN 없음");
+        text = Tr("R Chromium sets its PIN when you create the first "
+                  "passkey.",
+                  "R Chromium PIN은 첫 패스키를 만들 때 정합니다.");
         break;
       case kShimPasskeyCreate:
         heading = Tr("Create a passkey", "패스키 만들기");
@@ -3515,20 +3540,29 @@ class PasskeyWindow : public BWindow {
     }
 
     if (!notice) {
-      pin_ = new BTextControl("pin", kind_ == kShimPasskeySetPin
-                                         ? Tr("New PIN:", "새 PIN:")
-                                         : Tr("PIN:", "PIN:"),
+      const bool change = kind_ == kShimPasskeyChangePin;
+      const bool new_pin = kind_ == kShimPasskeySetPin || change;
+      BLayoutBuilder::Grid<> grid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING);
+      int row = 0;
+      if (change) {
+        current_ = new BTextControl("current",
+                                    Tr("Current PIN:", "현재 PIN:"), "", NULL);
+        current_->TextView()->HideTyping(true);
+        current_->TextView()->SetMaxBytes(63);
+        grid.AddTextControl(current_, 0, row++);
+      }
+      pin_ = new BTextControl("pin", new_pin ? Tr("New PIN:", "새 PIN:")
+                                             : Tr("PIN:", "PIN:"),
                               "", NULL);
       pin_->TextView()->HideTyping(true);
       pin_->TextView()->SetMaxBytes(63);
-      BLayoutBuilder::Grid<> grid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING);
-      grid.AddTextControl(pin_, 0, 0);
-      if (kind_ == kShimPasskeySetPin) {
+      grid.AddTextControl(pin_, 0, row++);
+      if (new_pin) {
         confirm_ = new BTextControl("confirm", Tr("Confirm PIN:", "PIN 확인:"),
                                     "", NULL);
         confirm_->TextView()->HideTyping(true);
         confirm_->TextView()->SetMaxBytes(63);
-        grid.AddTextControl(confirm_, 0, 1);
+        grid.AddTextControl(confirm_, 0, row++);
       }
       layout->AddItem(grid.Layout());
     }
@@ -3550,6 +3584,8 @@ class PasskeyWindow : public BWindow {
                               notice ? Tr("OK", "확인")
                                      : kind_ == kShimPasskeySetPin
                                            ? Tr("Set PIN", "PIN 설정")
+                                     : kind_ == kShimPasskeyChangePin
+                                           ? Tr("Change PIN", "PIN 변경")
                                            : Tr("Continue", "계속"),
                               new BMessage(kMsgPasskeyOk));
     BGroupLayout* buttons = BLayoutBuilder::Group<>(B_HORIZONTAL)
@@ -3564,7 +3600,9 @@ class PasskeyWindow : public BWindow {
     SetDefaultButton(ok);
 
     ResizeToPreferred();
-    if (pin_ != NULL)
+    if (current_ != NULL)
+      current_->MakeFocus(true);
+    else if (pin_ != NULL)
       pin_->MakeFocus(true);
 
     RegisterPasskeyPrompt(id_, this);
@@ -3611,6 +3649,15 @@ class PasskeyWindow : public BWindow {
       Finish(true, "", -1);
       return;
     }
+    std::string current;
+    if (current_ != NULL) {
+      current = current_->Text();
+      if (current.empty()) {
+        ShowError(Tr("Enter the current PIN.", "현재 PIN을 입력하세요."));
+        current_->MakeFocus(true);
+        return;
+      }
+    }
     const std::string pin = pin_->Text();
     if (static_cast<int>(pin.size()) < min_pin_length_) {
       ShowError(Fill(Tr("The PIN has at least %1 characters.",
@@ -3632,6 +3679,14 @@ class PasskeyWindow : public BWindow {
       if (account < 0)
         account = 0;
     }
+    if (current_ != NULL) {
+      // The current PIN, then the new one; `account` says where they meet.
+      std::string both = current + pin;
+      Finish(true, both.c_str(), static_cast<int>(current.size()));
+      std::fill(both.begin(), both.end(), '\0');
+      std::fill(current.begin(), current.end(), '\0');
+      return;
+    }
     Finish(true, pin.c_str(), account);
   }
 
@@ -3642,6 +3697,8 @@ class PasskeyWindow : public BWindow {
     UnregisterPasskeyPrompt(id_);
     if (handler_ != NULL)
       handler_(id_, accepted, pin, account);
+    if (current_ != NULL)
+      current_->SetText("");
     if (pin_ != NULL)
       pin_->SetText("");
     if (confirm_ != NULL)
@@ -3654,6 +3711,7 @@ class PasskeyWindow : public BWindow {
   PasskeyPromptHandler handler_;
   const int min_pin_length_;
   bool done_ = false;
+  BTextControl* current_ = NULL;
   BTextControl* pin_ = NULL;
   BTextControl* confirm_ = NULL;
   BListView* accounts_ = NULL;
@@ -3665,6 +3723,10 @@ class PasskeyWindow : public BWindow {
 const uint32 kMsgPasskeysSelect = 'rpkS';
 const uint32 kMsgPasskeysDelete = 'rpkD';
 const uint32 kMsgPasskeysReset = 'rpkR';
+const uint32 kMsgPasskeysChangePin = 'rpkP';
+
+// Set by Chromium (HaikuShimSetPasskeyChangePinHandler).
+PasskeyChangePinHandler g_passkey_change_pin_handler = NULL;
 
 // One "key=hex" line of a record that content/shell/browser/
 // haiku_passkeys.cc wrote.
@@ -3688,14 +3750,22 @@ std::string RecordField(const std::string& record, const char* name) {
   return std::string();
 }
 
+// The PIN record: "pin" (format 1) or "pin-<id>" (format 2).
+bool IsPinRecord(const char* identifier) {
+  return strcmp(identifier, "pin") == 0 || strncmp(identifier, "pin-", 4) == 0;
+}
+
+// One passkey, by credential id. A passkey can be in the keyring more than
+// once for a moment -- while it is encrypted again under a new PIN, the new
+// record is written before the old one is removed -- and is listed once.
 class PasskeyListItem : public BStringItem {
  public:
-  PasskeyListItem(const char* label, const std::string& identifier)
-      : BStringItem(label), identifier_(identifier) {}
-  const std::string& identifier() const { return identifier_; }
+  PasskeyListItem(const char* label, const std::string& credential)
+      : BStringItem(label), credential_(credential) {}
+  const std::string& credential() const { return credential_; }
 
  private:
-  std::string identifier_;
+  std::string credential_;
 };
 
 class PasskeysWindow : public BWindow {
@@ -3719,6 +3789,10 @@ class PasskeysWindow : public BWindow {
         "reset", Tr("Forget PIN and all passkeys" B_UTF8_ELLIPSIS,
                     "PIN과 모든 패스키 지우기" B_UTF8_ELLIPSIS),
         new BMessage(kMsgPasskeysReset));
+    change_pin_ = new BButton(
+        "change pin", Tr("Change PIN" B_UTF8_ELLIPSIS,
+                         "PIN 변경" B_UTF8_ELLIPSIS),
+        new BMessage(kMsgPasskeysChangePin));
     BLayoutBuilder::Group<>(this, B_VERTICAL)
         .SetInsets(B_USE_WINDOW_SPACING)
         .Add(new BStringView(
@@ -3728,6 +3802,7 @@ class PasskeysWindow : public BWindow {
         .Add(status_)
         .AddGroup(B_HORIZONTAL)
             .Add(reset)
+            .Add(change_pin_)
             .AddGlue()
             .Add(delete_)
         .End();
@@ -3750,7 +3825,7 @@ class PasskeysWindow : public BWindow {
                                 B_KEY_PURPOSE_ANY, cookie, key);
       if (result != B_OK)
         break;
-      if (strcmp(key.Identifier(), "pin") == 0) {
+      if (IsPinRecord(key.Identifier())) {
         has_pin_ = true;
         continue;
       }
@@ -3758,6 +3833,17 @@ class PasskeysWindow : public BWindow {
         continue;
       const std::string record(reinterpret_cast<const char*>(key.Data()),
                                key.DataLength());
+      const std::string credential = RecordField(record, "cred");
+      bool listed = false;
+      for (int i = 0; i < list_->CountItems(); ++i) {
+        if (static_cast<PasskeyListItem*>(list_->ItemAt(i))->credential() ==
+            credential) {
+          listed = true;
+          break;
+        }
+      }
+      if (listed)
+        continue;
       std::string name = RecordField(record, "name");
       const std::string display = RecordField(record, "display");
       if (name.empty())
@@ -3765,7 +3851,7 @@ class PasskeysWindow : public BWindow {
       std::string label = RecordField(record, "rp");
       if (!name.empty())
         label += "  \xe2\x80\x94  " + name;
-      list_->AddItem(new PasskeyListItem(label.c_str(), key.Identifier()));
+      list_->AddItem(new PasskeyListItem(label.c_str(), credential));
     }
     if (result == B_NOT_ALLOWED) {
       status_->SetText(Tr("Access to the keyring was disallowed.",
@@ -3779,6 +3865,7 @@ class PasskeysWindow : public BWindow {
       status_->SetText("");
     }
     delete_->SetEnabled(false);
+    change_pin_->SetEnabled(has_pin_ && g_passkey_change_pin_handler != NULL);
   }
 
   void MessageReceived(BMessage* message) override {
@@ -3802,16 +3889,39 @@ class PasskeysWindow : public BWindow {
                                    NULL, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
         alert->SetShortcut(0, B_ESCAPE);
         if (alert->Go() == 1) {
+          // Every record of this credential. Removing shifts the
+          // enumeration, so start over after each.
           BKeyStore store;
-          BKey key;
-          if (FindKeyByIdentifier(store, HAIKU_SHIM_PASSKEY_KEYRING,
-                                  item->identifier().c_str(), &key) == B_OK) {
-            store.RemoveKey(HAIKU_SHIM_PASSKEY_KEYRING, key);
+          for (int guard = 0; guard < 100; ++guard) {
+            uint32 cookie = 0;
+            bool removed = false;
+            while (true) {
+              BKey key;
+              if (store.GetNextKey(HAIKU_SHIM_PASSKEY_KEYRING, B_KEY_TYPE_ANY,
+                                   B_KEY_PURPOSE_ANY, cookie, key) != B_OK) {
+                break;
+              }
+              if (strncmp(key.Identifier(), "passkey-", 8) != 0)
+                continue;
+              const std::string record(
+                  reinterpret_cast<const char*>(key.Data()), key.DataLength());
+              if (RecordField(record, "cred") == item->credential()) {
+                removed =
+                    store.RemoveKey(HAIKU_SHIM_PASSKEY_KEYRING, key) == B_OK;
+                break;
+              }
+            }
+            if (!removed)
+              break;
           }
           Reload();
         }
         return;
       }
+      case kMsgPasskeysChangePin:
+        if (g_passkey_change_pin_handler != NULL)
+          g_passkey_change_pin_handler();
+        return;
       case kMsgPasskeysReset: {
         BAlert* alert = new BAlert(
             "reset passkeys",
@@ -3847,6 +3957,7 @@ class PasskeysWindow : public BWindow {
   BListView* list_ = NULL;
   BStringView* status_ = NULL;
   BButton* delete_ = NULL;
+  BButton* change_pin_ = NULL;
   bool has_pin_ = false;
 };
 
@@ -3957,6 +4068,11 @@ extern "C" void HaikuShimPasskeyPrompt(int prompt_id,
   }
   PasskeyWindow* window = new PasskeyWindow(prompt_id, *prompt, handler);
   window->Show();
+}
+
+extern "C" void HaikuShimSetPasskeyChangePinHandler(
+    PasskeyChangePinHandler handler) {
+  g_passkey_change_pin_handler = handler;
 }
 
 extern "C" void HaikuShimPasskeyPromptClose(int prompt_id) {
